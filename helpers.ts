@@ -275,15 +275,49 @@ export function buildAccessSnapshot(access?: AccessLike | null): AccessLike {
   return structuredClone(access || {});
 }
 
-/** Shape the object handed to openclaw's `writeConfigFile`: a deep copy of the
- *  loaded config with `channels.openmax.access` replaced by a deep copy of
- *  `access`. Copying both sides keeps the caller's snapshot usable as a diff
- *  base and keeps the written object independent of later live mutations. */
-export function configWithAccess(loadedConfig: any, access: AccessLike): any {
-  const cfg = structuredClone(loadedConfig ?? {});
-  const openmax = ((cfg.channels ||= {}).openmax ||= {});
-  openmax.access = structuredClone(access);
-  return cfg;
+interface RuntimeConfigWriter {
+  mutateConfigFile?: (options: {
+    afterWrite: { mode: "auto" };
+    mutate: (draft: any) => void;
+  }) => Promise<unknown>;
+  current?: () => any;
+  loadConfig?: () => any;
+  writeConfigFile?: (config: any) => Promise<unknown>;
+}
+
+async function writeOpenMaxConfig(
+  config: RuntimeConfigWriter,
+  update: (openmax: any) => void,
+): Promise<void> {
+  const mutate = (draft: any) => update(((draft.channels ??= {}).openmax ??= {}));
+  if (typeof config.mutateConfigFile === "function") {
+    await config.mutateConfigFile({ afterWrite: { mode: "auto" }, mutate });
+    return;
+  }
+  // Keep the host's live snapshot unchanged so the legacy writer can diff it.
+  const loaded = config.current?.() ?? (await config.loadConfig!());
+  const draft = structuredClone(loaded ?? {});
+  mutate(draft);
+  await config.writeConfigFile!(draft);
+}
+
+export function writeOpenMaxOwner(
+  config: RuntimeConfigWriter,
+  memberId: string,
+  name: string,
+): Promise<void> {
+  return writeOpenMaxConfig(config, (openmax) => {
+    openmax.owner = { memberId, ...(name ? { name } : {}) };
+  });
+}
+
+export function writeOpenMaxAccess(
+  config: RuntimeConfigWriter,
+  access: AccessLike,
+): Promise<void> {
+  return writeOpenMaxConfig(config, (openmax) => {
+    openmax.access = structuredClone(access);
+  });
 }
 
 // ─── Pull-first policy reconcile (replaces the unconditional periodic push) ──
