@@ -2,6 +2,6 @@
 
 ## 1.2.1
 
-- The plugin can load on OpenClaw releases that use the Plugin SDK subpaths.
+- The plugin loads on current OpenClaw releases.
 - Owner and access settings can be saved on current OpenClaw releases.
 - Requires OpenClaw 2026.3.7 or newer.

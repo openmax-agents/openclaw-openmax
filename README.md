@@ -38,6 +38,8 @@ Same two-layer pattern as [openclaw-hxa-connect](https://github.com/coco-xyz/ope
 
 ## Installation
 
+Requires OpenClaw 2026.3.7 or newer.
+
 1. Clone into your OpenClaw extensions directory:
    ```bash
    cd ~/.openclaw/extensions

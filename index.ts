@@ -600,8 +600,7 @@ async function deliverInbound(msg: any, _endpoint: string, priority?: 1 | 2 | 3)
   const st = state;
   if (!st) return { ok: false, failureClass: "wake_failed", retryAfterMs: 5_000 };
   const core = getRuntime();
-  // config.current() is the sanctioned cached-snapshot accessor; loadConfig()
-  // is kept as a fallback for older OpenClaw builds (it is deprecated, not gone).
+  // loadConfig() is the fallback for older OpenClaw builds without current().
   const cfg = (core as any).config.current?.() ?? (await (core as any).config.loadConfig());
   const acct = resolveOpenMaxConfig(cfg);
 
