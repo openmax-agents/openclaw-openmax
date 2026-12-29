@@ -3,13 +3,9 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { writeOpenMaxAccess, writeOpenMaxOwner } from "../helpers.ts";
 
-test("the plugin imports SDK symbols from the core entry point", () => {
+test("the plugin avoids the removed SDK root import", () => {
   const source = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
-  const imports = [...source.matchAll(/\bfrom\s+["'](openclaw\/plugin-sdk[^"']*)["']/g)];
-  assert.deepEqual(imports.map((match) => match[1]), [
-    "openclaw/plugin-sdk/core",
-    "openclaw/plugin-sdk/core",
-  ]);
+  assert.doesNotMatch(source, /\b(?:from|import)\s*["']openclaw\/plugin-sdk["']/);
 });
 
 const existingOwner = { memberId: "old-owner", name: "Previous Owner" };
