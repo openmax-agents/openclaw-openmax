@@ -12,7 +12,7 @@ import {
   buildAccessSnapshot,
   buildInboundBody,
   buildReportedPolicy,
-  configWithAccess,
+  writeOpenMaxAccess,
   decideReconcile,
   dropGroupFromReport,
   escapeXml,
@@ -190,7 +190,7 @@ test("buildReportedPolicy maps groups to conversation_id/mode/allow_from", () =>
 // snapshot the config writer diffs against. Live delivery worked, the write was
 // a no-op, and the new group was gone after a restart. Reverting the copy inside
 // buildAccessSnapshot must turn this test red.
-test("a policy event never mutates openclaw's config snapshot, and the persisted config carries the change", () => {
+test("a policy event never mutates openclaw's config snapshot, and the persisted config carries the change", async () => {
   // Shape of openclaw's runtime config snapshot; channels.openmax.access is
   // what resolveOpenMaxConfig(ctx.cfg) hands the plugin.
   const runtimeSnapshot: any = {
@@ -217,7 +217,11 @@ test("a policy event never mutates openclaw's config snapshot, and the persisted
 
   // 2. What we hand writeConfigFile() carries the new group, and differs from
   //    the snapshot — i.e. the diff against it cannot come out empty.
-  const written = configWithAccess(runtimeSnapshot, orgAccess);
+  let written: any;
+  await writeOpenMaxAccess({
+    current: () => runtimeSnapshot,
+    async writeConfigFile(config) { written = config; },
+  }, orgAccess);
   assert.deepEqual(Object.keys(written.channels.openmax.access.groups), ["g-new"]);
   assert.notDeepEqual(written.channels.openmax.access, runtimeSnapshot.channels.openmax.access);
   // Unrelated config is preserved, and neither side shares structure with it.

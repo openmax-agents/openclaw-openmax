@@ -1,5 +1,5 @@
-import type { OpenClawPluginApi, PluginRuntime } from "openclaw/plugin-sdk";
-import { emptyPluginConfigSchema } from "openclaw/plugin-sdk";
+import type { OpenClawPluginApi, PluginRuntime } from "openclaw/plugin-sdk/core";
+import { emptyPluginConfigSchema } from "openclaw/plugin-sdk/core";
 import { randomUUID } from "crypto";
 import { createRequire } from "module";
 import fs from "fs";
@@ -32,10 +32,11 @@ import {
   applyConfigEvent,
   buildAccessSnapshot,
   buildInboundBody,
-  configWithAccess,
   escapeXml,
   isSkipReply,
   labelMedia,
+  writeOpenMaxAccess,
+  writeOpenMaxOwner,
   reconcileAgentPolicy,
   resolveQueueModeOverride,
 } from "./helpers.ts";
@@ -309,31 +310,19 @@ function getRestStack(acct: OpenMaxChannelConfig): RestStack {
 async function persistOwner(memberId: string, name: string): Promise<void> {
   const runtime = getRuntime() as any;
   try {
-    // loadConfig()/current() return the LIVE shared config snapshot — clone
-    // before mutating so a failed write can't corrupt other consumers.
-    const loaded = runtime.config.current?.() ?? (await runtime.config.loadConfig());
-    const cfg = structuredClone(loaded ?? {});
-    const openmax = ((cfg.channels ||= {}).openmax ||= {});
-    openmax.owner = { memberId, ...(name ? { name } : {}) };
-    await runtime.config.writeConfigFile(cfg);
+    await writeOpenMaxOwner(runtime.config, memberId, name);
     console.log(`[openmax] owner persisted: member_id=${memberId} name="${name}"`);
   } catch (err: any) {
     console.error(`[openmax] owner persist failed: ${err?.message}`);
   }
 }
 
-// Persist the access policy (dmPolicy/dmAllowFrom/groupPolicy/groups) to
-// config.json. Mirrors persistOwner: clone the LIVE shared snapshot before
-// mutating so a failed write can't corrupt other consumers, and never hand the
-// writer an object that shares structure with its own diff base. Called after
-// an agent.config.* access event (or a server adoption) has already updated the
-// live orgConfig.access that the SDK's decideInbound gate reads — this makes the
-// edit survive a restart; the live update is what makes it take effect now.
+// The live access policy is already updated when this runs. Persist it so
+// the change survives a restart.
 async function persistAccess(access: OpenMaxAccessConfig): Promise<void> {
   const runtime = getRuntime() as any;
   try {
-    const loaded = runtime.config.current?.() ?? (await runtime.config.loadConfig());
-    await runtime.config.writeConfigFile(configWithAccess(loaded, access));
+    await writeOpenMaxAccess(runtime.config, access);
   } catch (err: any) {
     console.error(`[openmax] access persist failed: ${err?.message}`);
   }
@@ -974,9 +963,7 @@ async function startBridge(acct: OpenMaxChannelConfig, log: any): Promise<Bridge
     // Reconcile policy with cws-comm AFTER the owner pull, on the same 5-min
     // cadence. Also the recovery path for edits missed while offline: the
     // server's stored policy wins whenever we have not seen it before.
-    // Sequential, not parallel — persistOwner and persistAccess each
-    // read-modify-write the whole config file, so overlapping rounds could drop
-    // one of the two fields.
+    // Keep writes sequential for hosts whose legacy writer replaces the config.
     syncOwnerFromCore(orgConfig)
       .catch((e: any) => console.warn(`[openmax] periodic owner-sync failed: ${e?.message}`))
       .then(() => queuePolicyReconcile(st));
