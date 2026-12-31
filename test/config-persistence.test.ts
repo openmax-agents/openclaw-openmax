@@ -20,7 +20,7 @@ const cases = [
   },
   {
     field: "access",
-    mode: "auto",
+    mode: "none",
     write: (config: Parameters<typeof writeOpenMaxAccess>[0]) =>
       writeOpenMaxAccess(config, { dmAllowFrom: ["member"] }),
     expected: { dmAllowFrom: ["member"] },

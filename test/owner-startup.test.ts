@@ -14,6 +14,9 @@ interface Scenario {
   waitForMember?: Promise<void>;
   waitForTicket?: Promise<void>;
   missingMemberId?: boolean;
+  policy?: { dm_policy: string; group_scope: string; group_allowlist: string[]; groups: unknown[]; updated_at: number };
+  reports?: unknown[];
+  configEvent?: (event: string, data: unknown) => Promise<void>;
 }
 
 let scenario: Scenario;
@@ -26,6 +29,7 @@ const sdk = {
     async start() {
       scenario.steps.push("start");
       const org = this.options.orgConfigs[0];
+      scenario.configEvent = (event, data) => this.options.callbacks.onConfigEvent(org, { event, data });
       void this.options.tokenManager.getWsTicket(org.org_id).then(
         () => scenario.steps.push(`connect:${org.owner.member_id ?? ""}`),
         () => {},
@@ -37,6 +41,7 @@ const sdk = {
     apiPath(path: string) { return path; }
     async getForOrg(orgId: string, path: string) {
       assert.equal(orgId, "org");
+      if (path.endsWith("/policy")) return scenario.policy ?? { dm_policy: "owner", updated_at: 1 };
       scenario.steps.push(`read:${path}`);
       if (path !== "/members/self") return { display_name: "Owner" };
       await scenario.waitForMember;
@@ -45,6 +50,12 @@ const sdk = {
         throw new Error("member unavailable");
       }
       return { display_name: "Agent", owner_member_id: scenario.owner };
+    }
+    async putForOrg(orgId: string, path: string, payload: Omit<NonNullable<Scenario["policy"]>, "updated_at">) {
+      assert.equal(orgId, "org");
+      assert.equal(path, "/agents/self/reported-policy");
+      scenario.reports?.push(structuredClone(payload));
+      if (scenario.policy) scenario.policy = { ...payload, updated_at: scenario.policy.updated_at + 1 };
     }
   },
   TokenManager: class {
@@ -117,7 +128,9 @@ function begin(t: TestContext, options: Omit<Scenario, "steps">, localOwner?: st
         async mutateConfigFile({ afterWrite, mutate }: any) {
           const draft = structuredClone(cfg);
           mutate(draft);
-          steps.push(`write:${draft.channels.openmax.owner?.memberId}:${afterWrite.mode}`);
+          const openmax = draft.channels.openmax;
+          if (openmax.owner?.memberId) steps.push(`write:${openmax.owner.memberId}:${afterWrite.mode}`);
+          if ("access" in openmax) steps.push(`write-access:${afterWrite.mode}`);
         },
       },
     },
@@ -221,4 +234,27 @@ test("abort during ticket minting prevents a late connection", async (t) => {
   await setImmediate();
   assert.equal(steps.at(-1), "stop");
   assert.ok(!steps.includes("connect:"));
+});
+
+test("the registered gateway reports and persists a batched web edit against the server baseline", async (t) => {
+  const original = {
+    dm_policy: "owner", group_scope: "allowlist", group_allowlist: ["group"],
+    dm_allowlist: [], groups: [{ conversation_id: "group", mode: "smart", allow_from: ["*"] }], updated_at: 1,
+  };
+  const reports: unknown[] = [];
+  const { steps } = begin(t, { policy: original, reports });
+  await setImmediate();
+  assert.ok(scenario.configEvent, "registered bridge did not start");
+  const writes = steps.filter((step) => step.startsWith("write-access:")).length;
+  await scenario.configEvent("agent.config.dm_policy_changed", { policy: "open" });
+  await scenario.configEvent("agent.config.group_scope_changed", { scope: "open" });
+  assert.equal(scenario.policy?.dm_policy, "owner");
+  assert.equal(steps.filter((step) => step.startsWith("write-access:")).length, writes);
+  const updated = { ...original, dm_policy: "open", group_scope: "open" };
+  const { updated_at: _, ...expectedReport } = updated;
+  const deadline = Date.now() + 2_500;
+  while (reports.length === 0 && Date.now() < deadline) await delay(10);
+  assert.deepEqual(reports, [expectedReport]);
+  assert.deepEqual(scenario.policy, { ...updated, updated_at: 2 });
+  assert.equal(steps.at(-1), "write-access:none");
 });

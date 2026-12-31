@@ -104,6 +104,8 @@ test("dm_allowlist_changed add/remove/set mutate dmAllowFrom", () => {
   applyConfigEvent(a, "agent.config.dm_allowlist_changed", { action: "set", member_ids: ["z"] });
   assert.deepEqual(a.dmAllowFrom, ["z"]);
   assert.equal(applyConfigEvent(a, "agent.config.dm_allowlist_changed", { action: "add", member_ids: [] }).applied, false);
+  assert.equal(applyConfigEvent(a, "agent.config.dm_allowlist_changed", { action: "set", member_ids: [] }).applied, true);
+  assert.deepEqual(a.dmAllowFrom, []);
 });
 
 test("group_mode_changed sets mode; silent removes the group entry", () => {

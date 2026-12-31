@@ -1,3 +1,5 @@
+import { setTimeout as delay } from "node:timers/promises";
+
 // Pure, dependency-free helpers shared by the plugin and its unit tests.
 // Keep this module import-free — it must run under `node --test` without the
 // OpenClaw host or the SDK present.
@@ -121,7 +123,7 @@ export function applyConfigEvent(access: AccessLike, event: string, data: any): 
 
     case "agent.config.dm_allowlist_changed": {
       const { action, member_ids: memberIds } = data || {};
-      if (!Array.isArray(memberIds) || !memberIds.length) {
+      if (!Array.isArray(memberIds) || (action !== "set" && !memberIds.length)) {
         return { applied: false, note: "missing or empty member_ids" };
       }
       access.dmAllowFrom = access.dmAllowFrom || [];
@@ -201,8 +203,8 @@ export function applyConfigEvent(access: AccessLike, event: string, data: any): 
 // ─── Reported-policy payload (local access → cws-comm reported-policy) ───────
 // Payload shaping for PUT /agents/{memberId}/reported-policy — the body that
 // tells cws-comm what this agent's local policy is, so the server reflects a
-// fresh install's pre-populated policy. It is only ever sent when the reconcile
-// below has established that there is nothing on the server to overwrite; the
+// fresh install's pre-populated policy. It is only ever sent when a prior successful
+// read has established the baseline, preserving any unrelated settings; the
 // unconditional push it grew out of (zylos-openmax comm-bridge.js
 // syncConfigToComm, src/comm-bridge.js:1894-1900) is what erased server state.
 //
@@ -318,7 +320,7 @@ export function writeOpenMaxAccess(
   config: RuntimeConfigWriter,
   access: AccessLike,
 ): Promise<void> {
-  return writeOpenMaxConfig(config, { mode: "auto" }, (openmax) => {
+  return writeOpenMaxConfig(config, { mode: "none", reason: "OpenMax applies access changes to the live bridge" }, (openmax) => {
     openmax.access = structuredClone(access);
   });
 }
@@ -635,7 +637,15 @@ export async function reconcileAgentPolicy(deps: ReconcileDeps): Promise<Reconci
     return { action: "adopt", reason: decision.reason, marker: decision.marker, puts: 0 };
   }
 
-  // seed | push
+  return reportAgentPolicy(deps, decision);
+}
+
+async function reportAgentPolicy(
+  deps: Pick<ReconcileDeps, "putReportedPolicy" | "marker" | "log" | "warn">,
+  decision: ReconcileDecision,
+): Promise<ReconcileOutcome> {
+  const log = deps.log || (() => {});
+  const warn = deps.warn || (() => {});
   let payload = decision.payload!;
   let puts = 0;
   for (let round = 0; round < 2; round++) {
@@ -677,4 +687,192 @@ export async function reconcileAgentPolicy(deps: ReconcileDeps): Promise<Reconci
   }
   // Unreachable: the loop either returns or breaks out via the failure path.
   return { action: "failed", reason: "report retry exhausted", marker: deps.marker, puts };
+}
+
+const POLICY_DEBOUNCE_MS = 1_000;
+const POLICY_RETRY_MS = 2_000;
+const POLICY_DRAIN_TIMEOUT_MS = 5_000;
+
+type AccessEvent = { event: string; data: unknown };
+
+interface PolicySyncOptions extends Pick<ReconcileDeps, "getServerPolicy" | "putReportedPolicy" | "log" | "warn"> {
+  getAccess: () => AccessLike;
+  setAccess: (access: AccessLike) => void;
+  persistAccess: (access: AccessLike) => Promise<void>;
+  cancelRequests: () => void;
+}
+
+/** One serial queue owns the baseline, reports, and reconcile marker for an account. */
+export class PolicySync {
+  private options: PolicySyncOptions;
+  private chain: Promise<void> = Promise.resolve();
+  private timer?: ReturnType<typeof setTimeout>;
+  private baseline = false;
+  private pending: AccessEvent[] = [];
+  private revision = 0;
+  private reported = 0;
+  private marker = EMPTY_RECONCILE_MARKER;
+  private closed = false;
+  private drain?: Promise<void>;
+
+  constructor(options: PolicySyncOptions) {
+    this.options = options;
+  }
+
+  apply(event: string, data: unknown): ApplyConfigResult {
+    if (this.closed) return { applied: false, note: "account stopped" };
+    const result = applyConfigEvent(this.baseline ? this.options.getAccess() : {}, event, data);
+    if (!result.applied) return result;
+    if (!this.baseline) this.pending.push({ event, data: structuredClone(data) });
+    this.revision++;
+    this.schedule(POLICY_DEBOUNCE_MS, true);
+    return result;
+  }
+
+  reconcile(): Promise<void> {
+    if (this.closed || this.drain) return Promise.resolve();
+    return this.enqueue();
+  }
+
+  private enqueue(): Promise<void> {
+    this.chain = this.chain.then(() => this.round()).catch((error: unknown) => {
+      if (this.closed) return;
+      this.options.warn?.(`policy sync failed: ${error instanceof Error ? error.message : String(error)}`);
+      this.schedule(POLICY_RETRY_MS);
+    });
+    return this.chain;
+  }
+
+  private schedule(ms: number, debounce = false): void {
+    if (this.closed || this.drain || (this.timer && !debounce)) return;
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      void this.enqueue();
+    }, ms);
+    this.timer.unref?.();
+  }
+
+  private async readPolicy(): Promise<ServerPolicySnapshot> {
+    const server = await this.options.getServerPolicy();
+    if (!server || typeof server !== "object" || Array.isArray(server)) {
+      throw new Error("unreadable server policy");
+    }
+    return server;
+  }
+
+  private async round(): Promise<void> {
+    if (this.closed) return;
+    if (this.baseline && this.revision !== this.reported) {
+      await this.report();
+      return;
+    }
+
+    const server = await this.readPolicy();
+    if (this.closed) return;
+    // An edit received during the GET wins over that round's reconcile result.
+    if (this.baseline && this.revision !== this.reported) {
+      await this.report();
+      return;
+    }
+
+    const local = this.options.getAccess();
+    const decision = decideReconcile(local, server, this.marker);
+    if (!this.baseline) {
+      const hasPolicy = normalizeUpdatedAt(server.updated_at) > 0 ||
+        Boolean(server.groups?.length || server.group_allowlist?.length);
+      const access = hasPolicy ? serverPolicyToAccess(server, local) : local;
+      this.marker = { serverUpdatedAt: normalizeUpdatedAt(server.updated_at), localFingerprint: policyFingerprint(access) };
+      this.baseline = true;
+      for (const { event, data } of this.pending) applyConfigEvent(access, event, data);
+      this.pending = [];
+      this.options.setAccess(access);
+
+      if (this.revision !== this.reported) {
+        if (!this.timer || this.drain) await this.report();
+      } else if (!hasPolicy) {
+        await this.report();
+      } else if (policyFingerprint(local) !== this.marker.localFingerprint) {
+        await this.options.persistAccess(buildAccessSnapshot(access));
+      }
+      return;
+    }
+
+    if (decision.action === "push" || decision.action === "seed") {
+      await this.report();
+    } else {
+      this.marker = decision.marker;
+      if (decision.access) {
+        this.options.setAccess(decision.access);
+        await this.options.persistAccess(buildAccessSnapshot(decision.access));
+      }
+    }
+  }
+
+  private async report(): Promise<void> {
+    const revision = this.revision;
+    const access = buildAccessSnapshot(this.options.getAccess());
+    const localFingerprint = policyFingerprint(access);
+    const outcome = await reportAgentPolicy({
+      ...this.options,
+      marker: this.marker,
+      putReportedPolicy: (payload) => {
+        if (this.closed) throw new Error("account stopped");
+        return this.options.putReportedPolicy(payload);
+      },
+    }, {
+      action: "push",
+      reason: "report current access policy",
+      marker: { ...this.marker, localFingerprint },
+      payload: buildReportedPolicy(access),
+    });
+    if (this.closed) return;
+    if (outcome.action === "failed") {
+      this.schedule(this.revision !== revision ? POLICY_DEBOUNCE_MS : POLICY_RETRY_MS);
+      return;
+    }
+
+    this.reported = revision;
+    this.marker = outcome.marker;
+    try {
+      const server = await this.readPolicy();
+      if (this.closed) return;
+      this.marker = { serverUpdatedAt: normalizeUpdatedAt(server.updated_at), localFingerprint };
+    } catch (error) {
+      if (this.closed) return;
+      this.options.warn?.(`policy report saved, but reading its marker failed: ${error}`);
+      this.schedule(POLICY_RETRY_MS);
+    }
+    if (!this.closed && revision === this.revision) await this.options.persistAccess(access);
+    if (revision !== this.revision) this.schedule(POLICY_DEBOUNCE_MS);
+  }
+
+  stop(): Promise<void> {
+    if (this.drain) return this.drain;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.drain = this.finish();
+    return this.drain;
+  }
+
+  private async finish(): Promise<void> {
+    const timeout = new AbortController();
+    const flush = this.chain.then(async () => {
+      while (!this.closed && this.revision !== this.reported) {
+        const reported = this.reported;
+        await this.round();
+        if (this.reported === reported && !this.closed) await delay(POLICY_RETRY_MS, undefined, { signal: timeout.signal });
+      }
+    });
+    try {
+      await Promise.race([flush, delay(POLICY_DRAIN_TIMEOUT_MS, undefined, { signal: timeout.signal })]);
+    } catch (error) {
+      this.options.warn?.(`policy flush failed: ${error}`);
+    } finally {
+      this.closed = true;
+      this.options.cancelRequests();
+      timeout.abort();
+      if (this.revision !== this.reported) this.options.warn?.("stopping with an unconfirmed policy edit");
+    }
+  }
 }
