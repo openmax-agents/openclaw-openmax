@@ -174,6 +174,41 @@ test("retries a failed startup read and saves the server policy without a web ed
   assert.equal(fake.reports.length, 0);
 });
 
+test("rejects malformed startup policy responses and adopts the server policy after retry", async (t) => {
+  for (const malformed of [[], "<html>gateway</html>"]) {
+    await t.test(Array.isArray(malformed) ? "array response" : "HTML response", async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const fake = server();
+      const readPolicy = fake.getPolicy;
+      let recovered = false;
+      fake.getPolicy = async () => {
+        if (recovered) return readPolicy();
+        fake.calls.push("GET");
+        return malformed as unknown as ServerPolicySnapshot;
+      };
+      const account = plugin(t, fake);
+
+      await account.policy.reconcile();
+      assert.deepEqual(fake.calls, ["GET"]);
+      assert.equal(account.writes.length, 0);
+
+      recovered = true;
+      t.mock.timers.tick(2_000);
+      await setImmediate();
+
+      assert.deepEqual(fake.calls, ["GET", "GET"]);
+      const expected = {
+        dmPolicy: "owner",
+        dmAllowFrom: [],
+        groupPolicy: "allowlist",
+        groups: { "retained-group": { mode: "smart", allowFrom: ["*"] } },
+      };
+      assert.deepEqual(account.live(), expected);
+      assert.deepEqual(account.writes, [expected]);
+    });
+  }
+});
+
 test("keeps and reports a web edit received during a reconcile read of newer server policy", async (t) => {
   const fake = server();
   const account = plugin(t, fake);
