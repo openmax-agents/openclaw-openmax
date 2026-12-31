@@ -22,7 +22,9 @@ const messages = `${detail}/messages`;
 const mention = (member_id: string) => ({ type: "member", member_id });
 let sequence = 0;
 
-function setup(t: TestContext) {
+function setup(t: TestContext, conversation: { type: string; parent_conversation_id?: string } = {
+  type: "GROUP", parent_conversation_id: "group",
+}) {
   const dir = mkdtempSync(join(tmpdir(), "openmax-outbound-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const orgId = `org-${++sequence}`;
@@ -41,7 +43,7 @@ function setup(t: TestContext) {
       } else {
         reads.push(path);
         await behavior?.(path);
-        if (path === detail) data = { type: "group", parent_conversation_id: "group" };
+        if (path === detail) data = conversation;
         else if (path === members) {
           data = [
             { display_name: "张三", member_id: "zhang" }, { display_name: "李四", member_id: "li" },
@@ -63,8 +65,9 @@ function setup(t: TestContext) {
     logger: { info() {} },
   } as Parameters<typeof plugin.register>[0]);
   const cfg = { channels: { openmax: { coreUrl, orgId, agentToken: "fake-key" } } };
+  const to = conversation.parent_conversation_id ? "group|thread:topic" : "topic";
   return {
-    send: (text: string) => channel.outbound.sendText({ cfg, to: "group|thread:topic", text }),
+    send: (text: string) => channel.outbound.sendText({ cfg, to, text }),
     sends, reads,
     failWith: (fn?: typeof behavior) => { behavior = fn; },
   };
@@ -94,6 +97,19 @@ test("uses the topic's parent roster and matches SDK name boundaries", async (t)
   }
   assert.deepEqual(app.reads, [detail, members]);
 });
+
+for (const parent of [undefined, "group"]) {
+  test(`skips the roster for a DM ${parent ? "topic" : "conversation"}`, async (t) => {
+    const app = setup(t, { type: "DM", parent_conversation_id: parent });
+    await app.send("@张三");
+    assert.deepEqual(app.reads, [detail]);
+    assert.equal(app.sends.length, 1);
+    await app.send("@张三");
+    assert.deepEqual(app.reads, [detail]);
+    assert.deepEqual(app.sends.map((body) => body.content.body.text), ["@张三", "@张三"]);
+    assert.ok(app.sends.every((body) => !("mentions" in body)));
+  });
+}
 
 test("puts each notification on its first matching chunk and carries split names to the last chunk", async (t) => {
   const app = setup(t);

@@ -37,7 +37,8 @@ export function createOutboundMentions(
         type?: string;
         parent_conversation_id?: string;
       };
-      parent = detail.parent_conversation_id || (detail.type === "dm" ? null : conversationId);
+      const isDm = detail.type?.toLowerCase() === "dm";
+      parent = isDm ? null : detail.parent_conversation_id || conversationId;
       parents.set(conversationId, parent);
     }
     if (parent === null) return;
