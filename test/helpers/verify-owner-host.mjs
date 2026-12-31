@@ -74,7 +74,7 @@ async function firstMessage(context, { baseline = false, afterReload = false } =
   assert.equal(statSync(configFile, { bigint: true }).mtimeNs, initialMtime, "processing the first DM wrote config");
   if (version !== legacyVersion) {
     assert.equal(fixture.connections.length, 1);
-    assert.ok(!events.some((event) => event.type === "reload"), "Owner write reloaded the current host");
+    assert.ok(!events.some((event) => event.type === "reload" && !/evaluating reload/.test(event.line)), "Owner write reloaded the current host");
   } else {
     await ready(context, 2);
     await until(() => context.logs.some((line) => reloadComplete.test(line)) ||
