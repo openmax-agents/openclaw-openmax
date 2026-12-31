@@ -13,7 +13,7 @@ import {
 } from "../fixtures/owner-loopback.mjs";
 
 const netGuard = fileURLToPath(new URL("../fixtures/loopback-only.mjs", import.meta.url));
-export const hostReady = /gateway.*(?:listening on|http server listening|\bready\b)/i;
+export const hostReady = /\[gateway\] (?:listening on|http server listening|ready\b)/i;
 export const reloadComplete = /config hot reload applied|config reload complete/i;
 
 async function freePort() {
