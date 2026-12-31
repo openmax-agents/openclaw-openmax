@@ -210,14 +210,18 @@ test("abort during retry clears the delay and exits without connecting", async (
   assert.ok(!steps.includes("start"));
 });
 
-test("abort exits while the member request is pending and discards its result", async (t) => {
+test("abort exits while the member request is pending and discards its result", { timeout: 1_000 }, async (t) => {
   const member = deferred();
+  t.signal.addEventListener("abort", member.resolve, { once: true });
   const { controller, done, steps } = begin(t, { waitForMember: member.promise, owner: "server-owner" });
   await setImmediate();
   assert.equal(steps.at(-1), "read:/members/self");
-  controller.abort();
-  await done;
-  member.resolve();
+  try {
+    controller.abort();
+    await done;
+  } finally {
+    member.resolve();
+  }
   await setImmediate();
   assert.ok(!steps.some((step) => step === "start" || step.startsWith("write:")));
 });

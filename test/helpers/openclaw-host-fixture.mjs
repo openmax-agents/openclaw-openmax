@@ -177,7 +177,7 @@ export async function withGateway(host, source, name, scenario, run) {
       gateway = launch(host, { directory, configFile, args: ["gateway", "run"] }, (line) => {
         logs.push(line);
         if (/owner persisted:/.test(line)) record("owner-persisted");
-        if (/config change detected|config (?:hot reload applied|change requires)|gateway restarting/.test(line)) {
+        if (reloadComplete.test(line) || /config change detected|config change requires|gateway restarting/.test(line)) {
           record("reload", { line });
         }
         if (hostReady.test(line)) record("host-ready", { line });

@@ -41,21 +41,37 @@ async function firstMessage(context, { baseline = false, afterReload = false } =
   const { configFile, events, fixture, owner, start, until, version } = context;
   fixture.delayModel(1200);
   start();
-  await ready(context);
-  const firstSocket = events.find((event) => event.type === "ws-open");
-  const countAtSend = afterReload ? 2 : 1;
+  let countAtSend = 1;
+  let inboxSync;
   if (afterReload) {
-    await ready(context, 2);
-    assertOwnerBeforeConnect(context, 2);
-    await until(() => context.logs.some((line) => reloadComplete.test(line)) ||
-      events.filter((event) => event.type === "host-ready").length >= 2, "legacy host reload completion");
+    let reloadIndex;
+    await until(() => {
+      let readyCount = 0;
+      reloadIndex = events.findIndex((event) =>
+        (event.type === "reload" && reloadComplete.test(event.line)) ||
+        (event.type === "host-ready" && ++readyCount === 2));
+      return reloadIndex >= 0;
+    }, "legacy host reload completion");
+    await until(() => {
+      const after = events.slice(reloadIndex + 1);
+      const socketIndex = after.findLastIndex((event) => event.type === "ws-open");
+      if (socketIndex < 0) return false;
+      countAtSend = after[socketIndex].count;
+      inboxSync = after.slice(socketIndex + 1).find((event) => event.type === "sync");
+      return Boolean(inboxSync);
+    }, "socket and inbox sync after legacy reload");
+    assertOwnerBeforeConnect(context, countAtSend);
+  } else {
+    await ready(context);
+    inboxSync = events.find((event) => event.type === "sync");
   }
+  const firstSocket = events.find((event) => event.type === "ws-open");
   const initialMtime = statSync(configFile, { bigint: true }).mtimeNs;
   assert.equal(fixture.connections.length, countAtSend, "DM was not sent in the intended reload window");
   if (!afterReload && version === legacyVersion) {
     assert.ok(!context.logs.some((line) => reloadComplete.test(line)), "Reload completed before the DM was sent");
   }
-  assert.equal(events.filter((event) => event.type === "sync")[countAtSend - 1].inboxSize, 0);
+  assert.equal(inboxSync.inboxSize, 0);
   fixture.dm(ownerId, "first owner DM");
 
   if (baseline) {
@@ -75,7 +91,7 @@ async function firstMessage(context, { baseline = false, afterReload = false } =
   if (version !== legacyVersion) {
     assert.equal(fixture.connections.length, 1);
     assert.ok(!events.some((event) => event.type === "reload" && !/evaluating reload/.test(event.line)), "Owner write reloaded the current host");
-  } else {
+  } else if (!afterReload) {
     await ready(context, 2);
     await until(() => context.logs.some((line) => reloadComplete.test(line)) ||
       events.filter((event) => event.type === "host-ready").length >= 2, "legacy host reload completion");
