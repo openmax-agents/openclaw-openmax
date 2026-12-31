@@ -5,6 +5,7 @@ import { createRequire } from "module";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { setTimeout as delay } from "node:timers/promises";
 
 // Layer 1 (protocol) comes from the shared SDK: WS lifecycle, auth chain
 // (api_key → JWT → ws-ticket), sync catch-up + inbox-ledger dedupe, and the
@@ -373,21 +374,17 @@ async function resolveMemberName(st: BridgeState, orgId: string, memberId: strin
 // @-mention matching) and owner_member_id. INVARIANT (from source): never CLEAR
 // a local owner when core reports none — that preserves the SDK's first-DM
 // auto-bind fallback (decideInbound bindOwnerHint → onOwnerBind). Persists via
-// the existing persistOwner path; best-effort, never throws.
-async function syncOwnerFromCore(orgConfig: any): Promise<void> {
-  const st = state;
-  if (!st) return;
-  const selfMemberId = orgConfig?.self?.member_id;
-  // member_id is written back by the token exchange (onMemberId); if it isn't
-  // there yet, skip this round — the next periodic tick / reconnect retries.
-  if (!selfMemberId) return;
+// the existing persistOwner path. An absent Owner and a failed read have
+// different startup behavior, so only a successful member read resolves.
+async function syncOwnerFromCore(st: BridgeState, signal?: AbortSignal): Promise<void> {
+  const { orgConfig, http } = st;
+  const selfMemberId = orgConfig.self?.member_id;
+  if (!selfMemberId) throw new Error("self member_id unavailable");
 
-  let member: any;
-  try {
-    member = await st.http.getForOrg(orgConfig.org_id, st.http.apiPath(`/members/${selfMemberId}`));
-  } catch (err: any) {
-    console.warn(`[openmax] owner-sync: fetch self member failed: ${err?.message} — keeping local owner`);
-    return;
+  const member = await http.getForOrg(orgConfig.org_id, http.apiPath(`/members/${selfMemberId}`));
+  signal?.throwIfAborted();
+  if (!member || typeof member !== "object" || Array.isArray(member)) {
+    throw new Error("invalid self member response");
   }
 
   // Authoritative self display_name: sync into the live orgConfig so the SDK's
@@ -406,18 +403,23 @@ async function syncOwnerFromCore(orgConfig: any): Promise<void> {
   const localOwnerId = orgConfig.owner?.member_id || "";
   if (coreOwnerId === localOwnerId) return; // already in sync
 
-  let ownerName = "";
-  try {
-    ownerName = (await resolveMemberName(st, orgConfig.org_id, coreOwnerId)) || "";
-  } catch {
-    /* display name is cosmetic */
-  }
+  const ownerName = (await resolveMemberName(st, orgConfig.org_id, coreOwnerId)) || "";
+  signal?.throwIfAborted();
 
   // Update the live orgConfig in place (the gate sees the new owner without a
   // restart) and persist to config.json via the existing owner-write path.
   orgConfig.owner = { member_id: coreOwnerId, name: ownerName };
   console.log(`[openmax] owner synced from core: ${localOwnerId || "(none)"} → ${coreOwnerId}${ownerName ? ` (${ownerName})` : ""}`);
   await persistOwner(coreOwnerId, ownerName);
+}
+
+async function syncLiveOwner(st: BridgeState): Promise<void> {
+  if (state !== st || !st.orgConfig.self?.member_id) return;
+  try {
+    await syncOwnerFromCore(st);
+  } catch (err: any) {
+    console.warn(`[openmax] owner-sync: fetch self member failed: ${err?.message} — keeping local owner`);
+  }
 }
 
 // ─── Policy reconcile with cws-comm (read first, then decide) ────────────────
@@ -501,7 +503,8 @@ async function handleConfigEvent(orgConfig: any, evt: { event: string; data: any
     const oldOwner = data?.old_owner_member_id;
     const newOwner = data?.new_owner_member_id;
     console.log(`[openmax] owner_changed event: ${oldOwner || "(none)"} → ${newOwner || "(none)"} by=${data?.changed_by || "?"} reason=${data?.reason || "?"}`);
-    await syncOwnerFromCore(orgConfig);
+    const st = state;
+    if (st?.orgConfig === orgConfig) await syncLiveOwner(st);
     return;
   }
 
@@ -816,7 +819,40 @@ function stableDeviceId(dataDir: string): string {
   return v;
 }
 
-async function startBridge(acct: OpenMaxChannelConfig, log: any): Promise<BridgeState> {
+async function syncStartupOwner(
+  st: BridgeState,
+  tokenManager: TokenManager,
+  logger: { warn: (message: string) => void },
+  signal?: AbortSignal,
+): Promise<void> {
+  const { orgConfig } = st;
+  let retryMs = 1_000;
+  while (true) {
+    signal?.throwIfAborted();
+    try {
+      await tokenManager.getAccessToken(orgConfig.org_id);
+      signal?.throwIfAborted();
+      // A cached token does not call onMemberId for this account invocation.
+      if (!orgConfig.self.member_id) await tokenManager.exchange(orgConfig.org_id);
+      signal?.throwIfAborted();
+      await syncOwnerFromCore(st, signal);
+      return;
+    } catch (err: any) {
+      signal?.throwIfAborted();
+      const reason = err?.message ?? String(err);
+      if (orgConfig.owner?.member_id) {
+        logger.warn(`[openmax] startup owner-sync failed: ${reason}; keeping local owner`);
+        return;
+      }
+      logger.warn(`[openmax] startup owner-sync failed: ${reason}; retrying in ${retryMs}ms`);
+      await delay(retryMs, undefined, { signal });
+      retryMs = Math.min(retryMs * 2, 30_000);
+    }
+  }
+}
+
+async function startBridge(acct: OpenMaxChannelConfig, log: any, signal?: AbortSignal): Promise<BridgeState> {
+  signal?.throwIfAborted();
   // The SDK http client logs full RPC responses (incl. the token-exchange
   // response carrying JWT + refresh token) unless COCO_RPC_LOG=0. Default it
   // off; an operator can still opt in explicitly.
@@ -841,8 +877,8 @@ async function startBridge(acct: OpenMaxChannelConfig, log: any): Promise<Bridge
     // cws-core writes the agent's member_id back on token exchange; keep the
     // live orgConfig in sync so the self-echo / @-mention gates work.
     // NOTE the SDK signature is (orgId, memberId).
-    onMemberId: (_orgId: string, memberId: string) => {
-      if (memberId) orgConfig.self.member_id = memberId;
+    onMemberId: (orgId: string, memberId: string) => {
+      if (orgId === orgConfig.org_id && memberId) orgConfig.self.member_id = memberId;
     },
     logger,
   });
@@ -877,6 +913,16 @@ async function startBridge(acct: OpenMaxChannelConfig, log: any): Promise<Bridge
   } catch (err: any) {
     console.warn(`[openmax] slug→org_id store migration failed: ${err?.message}`);
   }
+
+  // SDK WS setup can still be awaiting its ticket when the host cancels.
+  // Check after minting too, so a stopped WS loop cannot open a late socket.
+  const getWsTicket = tokenManager.getWsTicket.bind(tokenManager);
+  tokenManager.getWsTicket = async (orgId: string) => {
+    signal?.throwIfAborted();
+    const ticket = await getWsTicket(orgId);
+    signal?.throwIfAborted();
+    return ticket;
+  };
 
   const bridge = new CwsAgentBridge({
     http,
@@ -948,9 +994,13 @@ async function startBridge(acct: OpenMaxChannelConfig, log: any): Promise<Bridge
     memberNames: new Map(),
     policyMarker: EMPTY_RECONCILE_MARKER,
   };
-  state = st;
   try {
+    await syncStartupOwner(st, tokenManager, logger, signal);
+    signal?.throwIfAborted();
+
+    state = st;
     await bridge.start();
+    signal?.throwIfAborted();
   } catch (err) {
     await stopBridge(st);
     throw err;
@@ -963,9 +1013,7 @@ async function startBridge(acct: OpenMaxChannelConfig, log: any): Promise<Bridge
     // cadence. Also the recovery path for edits missed while offline: the
     // server's stored policy wins whenever we have not seen it before.
     // Keep writes sequential for hosts whose legacy writer replaces the config.
-    syncOwnerFromCore(orgConfig)
-      .catch((e: any) => console.warn(`[openmax] periodic owner-sync failed: ${e?.message}`))
-      .then(() => queuePolicyReconcile(st));
+    void syncLiveOwner(st).then(() => queuePolicyReconcile(st));
   }, OWNER_SYNC_INTERVAL_MS);
   st.ownerSyncTimer.unref?.();
   return st;
@@ -1055,24 +1103,33 @@ const openMaxChannel = {
     startAccount: async (ctx: any) => {
       const acct = resolveOpenMaxConfig(ctx.cfg);
       ctx.setStatus?.({ accountId: ctx.accountId || ACCOUNT_ID });
+      const signal: AbortSignal | undefined = ctx.abortSignal;
+      if (signal?.aborted) return;
+      let resolveAbort!: () => void;
+      const aborted = new Promise<void>((resolve) => { resolveAbort = resolve; });
+      const onAbort = () => resolveAbort();
+      signal?.addEventListener("abort", onAbort, { once: true });
+
       let st: BridgeState | null = null;
-      if (acct.coreUrl && acct.wsUrl && acct.agentToken && acct.orgId) {
-        try {
-          st = await startBridge(acct, ctx.log);
-          ctx.log?.info?.("openmax: bridge started");
-        } catch (err: any) {
-          // startBridge already tore down its own half-started bridge.
-          ctx.log?.error?.(`openmax: bridge start failed: ${err?.message}`);
+      try {
+        if (acct.coreUrl && acct.wsUrl && acct.agentToken && acct.orgId) {
+          const starting = startBridge(acct, ctx.log, signal);
+          // The SDK has no abortable REST API. Let the account exit promptly,
+          // while startBridge guards each step before it can connect or persist.
+          try {
+            st = (await Promise.race([starting, aborted])) ?? null;
+            if (st && !signal?.aborted) ctx.log?.info?.("openmax: bridge started");
+          } catch (err: any) {
+            if (!signal?.aborted) ctx.log?.error?.(`openmax: bridge start failed: ${err?.message}`);
+          }
+        } else {
+          ctx.log?.warn?.("openmax: coreUrl/wsUrl/agentToken/orgId not fully configured, account idle");
         }
-      } else {
-        ctx.log?.warn?.("openmax: coreUrl/wsUrl/agentToken/orgId not fully configured, account idle");
+        await aborted;
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+        if (st) await stopBridge(st);
       }
-      await new Promise<void>((resolve) => {
-        if (ctx.abortSignal?.aborted) return resolve();
-        ctx.abortSignal?.addEventListener("abort", () => resolve(), { once: true });
-      });
-      // Tear down only the bridge THIS invocation started (restart-race safe).
-      if (st) await stopBridge(st);
     },
     stopAccount: async (_ctx: any) => {
       await stopBridge();
