@@ -17,6 +17,7 @@ interface Scenario {
   invalidMember?: boolean;
   waitForStart?: Promise<void>;
   configEvent?: (event: string) => Promise<void>;
+  bindOwner?: (memberId: string, name: string) => void;
   liveOwner?: () => string | undefined;
 }
 
@@ -31,6 +32,7 @@ const sdk = {
       scenario.steps.push("start");
       const org = this.options.orgConfigs[0];
       scenario.configEvent = (event) => this.options.callbacks.onConfigEvent(org, { event, data: {} });
+      scenario.bindOwner = (memberId, name) => this.options.callbacks.onOwnerBind(org.org_id, memberId, name);
       scenario.liveOwner = () => org.owner.member_id;
       await scenario.waitForStart;
       void this.options.tokenManager.getWsTicket(org.org_id).then(
@@ -146,7 +148,7 @@ function begin(t: TestContext, options: Omit<Scenario, "steps">, localOwner?: st
       rmSync(dir, { force: true, recursive: true });
     }
   });
-  return { controller, done, steps };
+  return { controller, done, steps, cfg, gateway };
 }
 
 for (const cached of [false, true]) {
@@ -289,3 +291,26 @@ test("an account with an already aborted signal exits without starting", { timeo
   await done;
   assert.deepEqual(steps, []);
 });
+
+for (const reuseConfig of [true, false]) {
+  test(`first-DM Owner binding follows config identity on account restart (reuse: ${reuseConfig})`, { timeout: 1_000 }, async (t) => {
+    const { controller, done, steps, cfg, gateway } = begin(t, {});
+    await setImmediate();
+    assert.ok(scenario.bindOwner);
+    scenario.bindOwner("alice", "Alice");
+    await setImmediate();
+    assert.ok(steps.includes("write:alice:none"));
+    controller.abort();
+    await done;
+
+    const next = new AbortController();
+    const restarted = gateway.startAccount({ cfg: reuseConfig ? cfg : structuredClone(cfg), abortSignal: next.signal });
+    try {
+      await setImmediate();
+      assert.equal(steps.at(-1), reuseConfig ? "connect:alice" : "connect:");
+    } finally {
+      next.abort();
+      await restarted;
+    }
+  });
+}
