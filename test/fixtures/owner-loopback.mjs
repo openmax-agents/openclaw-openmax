@@ -53,7 +53,7 @@ function replyModel(response, body) {
   response.end("data: [DONE]\n\n");
 }
 
-export async function startOwnerFixture(record, readOwner, { serverOwner = ownerId, route } = {}) {
+export async function startOwnerFixture(record, readOwner, { serverOwner = ownerId, route, numericIds = false } = {}) {
   const messages = [];
   const replies = [];
   const connections = [];
@@ -84,6 +84,7 @@ export async function startOwnerFixture(record, readOwner, { serverOwner = owner
         });
       }
       if (path === "/auth/ws-ticket" && method === "POST") {
+        record("ticket");
         const ticket = randomUUID();
         tickets.add(ticket);
         return replyJson(response, { ticket });
@@ -136,7 +137,7 @@ export async function startOwnerFixture(record, readOwner, { serverOwner = owner
         if (action === "read" && method === "POST") return replyJson(response, {});
         if (action === "messages" && method === "GET") {
           return replyJson(response, messageId
-            ? messages.find((message) => message.id === messageId)
+            ? messages.find((message) => String(message.id) === messageId)
             : messages.filter((message) => message.conversation_id === conversationId));
         }
         if (action === "messages" && method === "POST") {
@@ -183,6 +184,7 @@ export async function startOwnerFixture(record, readOwner, { serverOwner = owner
 
   return {
     port: server.address().port,
+    conversationId(memberId) { return conversations.get(memberId); },
     replies,
     connections,
     failSelfReads(count) { memberReadFailures = count; },
@@ -200,9 +202,9 @@ export async function startOwnerFixture(record, readOwner, { serverOwner = owner
       if (ws?.readyState !== 1) throw new Error("No open fixture WS for frame delivery");
       ws.send(JSON.stringify(frame));
     },
-    dm(sender, text) {
+    dm(sender, text, { live = true } = {}) {
       const message = {
-        id: String(10001 + messages.length),
+        id: numericIds ? 10001 + messages.length : String(10001 + messages.length),
         conversation_id: conversations.get(sender),
         sender_id: sender,
         sender_type: "HUMAN",
@@ -214,7 +216,7 @@ export async function startOwnerFixture(record, readOwner, { serverOwner = owner
       };
       messages.push(message);
       record("dm", { sender, id: message.id, text });
-      this.frame({ type: "message", payload: message });
+      if (live) this.frame({ type: "message", payload: message });
       return message.id;
     },
   };
