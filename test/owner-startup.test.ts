@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
+import type { AccessLike } from "../helpers.ts";
 
 interface Scenario {
   steps: string[];
@@ -16,7 +17,12 @@ interface Scenario {
   missingMemberId?: boolean;
   policy?: { dm_policy: string; group_scope: string; group_allowlist: string[]; groups: unknown[]; updated_at: number };
   reports?: unknown[];
-  configEvent?: (event: string, data: unknown) => Promise<void>;
+  legacyWrites?: Array<{ owner?: { memberId?: string }; access?: AccessLike }>;
+  initialAccess?: AccessLike;
+  configEvent?: (event: string, data?: unknown) => Promise<void>;
+  invalidMember?: boolean;
+  waitForStart?: Promise<void>;
+  liveOwner?: () => string | undefined;
 }
 
 let scenario: Scenario;
@@ -29,7 +35,9 @@ const sdk = {
     async start() {
       scenario.steps.push("start");
       const org = this.options.orgConfigs[0];
-      scenario.configEvent = (event, data) => this.options.callbacks.onConfigEvent(org, { event, data });
+      scenario.configEvent = (event, data = {}) => this.options.callbacks.onConfigEvent(org, { event, data });
+      scenario.liveOwner = () => org.owner.member_id;
+      await scenario.waitForStart;
       void this.options.tokenManager.getWsTicket(org.org_id).then(
         () => scenario.steps.push(`connect:${org.owner.member_id ?? ""}`),
         () => {},
@@ -49,6 +57,7 @@ const sdk = {
         scenario.failures--;
         throw new Error("member unavailable");
       }
+      if (scenario.invalidMember) return null;
       return { display_name: "Agent", owner_member_id: scenario.owner };
     }
     async putForOrg(orgId: string, path: string, payload: Omit<NonNullable<Scenario["policy"]>, "updated_at">) {
@@ -105,10 +114,9 @@ function deferred() {
   return { promise, resolve };
 }
 
-function begin(t: TestContext, options: Omit<Scenario, "steps">, localOwner?: string) {
+function begin(t: TestContext, options: Omit<Scenario, "steps">, localOwner?: string, controller = new AbortController()) {
   scenario = { steps: [], ...options };
   const steps = scenario.steps;
-  const controller = new AbortController();
   const dir = mkdtempSync(join(tmpdir(), "openmax-owner-startup-"));
   let gateway: any;
   const cfg = {
@@ -119,13 +127,19 @@ function begin(t: TestContext, options: Omit<Scenario, "steps">, localOwner?: st
         orgId: "org",
         agentToken: "test-placeholder",
         ...(localOwner ? { owner: { memberId: localOwner } } : {}),
+        ...(options.initialAccess ? { access: options.initialAccess } : {}),
       },
     },
   };
   plugin.register({
     runtime: {
       state: { resolveStateDir: () => dir },
-      config: {
+      config: options.legacyWrites ? {
+        loadConfig: () => cfg,
+        async writeConfigFile(draft: typeof cfg) {
+          options.legacyWrites?.push(draft.channels.openmax);
+        },
+      } : {
         async mutateConfigFile({ afterWrite, mutate }: any) {
           const draft = structuredClone(cfg);
           mutate(draft);
@@ -145,8 +159,13 @@ function begin(t: TestContext, options: Omit<Scenario, "steps">, localOwner?: st
   });
   t.after(async () => {
     controller.abort();
-    await done;
-    rmSync(dir, { force: true, recursive: true });
+    const cleanup = new AbortController();
+    try {
+      await Promise.race([done, delay(500, undefined, { signal: cleanup.signal })]);
+    } finally {
+      cleanup.abort();
+      rmSync(dir, { force: true, recursive: true });
+    }
   });
   return { controller, done, steps };
 }
@@ -288,4 +307,87 @@ test("reports a pending web edit before stopping the bridge", async (t) => {
   }]);
   assert.equal(scenario.policy?.dm_policy, "open");
   assert.deepEqual(steps.filter((step) => step === "report" || step === "stop"), ["report", "stop"]);
+});
+
+test("an invalid member response retries without connecting", async (t) => {
+  const { steps } = begin(t, { invalidMember: true });
+  await setImmediate();
+  assert.match(steps.at(-1)!, /invalid self member response.*retrying/);
+  assert.ok(!steps.includes("start"));
+});
+
+test("an Owner change event updates live and saved Owner", async (t) => {
+  const { steps } = begin(t, { owner: "old-owner" }, "old-owner");
+  await setImmediate();
+  assert.ok(scenario.configEvent);
+  scenario.owner = "new-owner";
+  await scenario.configEvent("agent.config.owner_changed");
+  assert.equal(scenario.liveOwner?.(), "new-owner");
+  assert.ok(steps.includes("write:new-owner:none"));
+});
+
+test("an aborted account stops a bridge whose start finishes late", { timeout: 1_000 }, async (t) => {
+  const starting = deferred();
+  const { controller, done, steps } = begin(t, { waitForStart: starting.promise });
+  try {
+    await setImmediate();
+    assert.ok(steps.includes("start"));
+    controller.abort();
+    await done;
+  } finally {
+    starting.resolve();
+  }
+  await setImmediate();
+  assert.ok(steps.includes("stop"));
+});
+
+test("the periodic Owner sync reads and saves an Owner change", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { steps } = begin(t, { owner: "old-owner" }, "old-owner");
+  await setImmediate();
+  scenario.owner = "new-owner";
+  t.mock.timers.tick(5 * 60 * 1000);
+  await setImmediate();
+  assert.equal(scenario.liveOwner?.(), "new-owner");
+  assert.ok(steps.includes("write:new-owner:none"));
+});
+
+test("an account with an already aborted signal exits without starting", { timeout: 1_000 }, async (t) => {
+  const controller = new AbortController();
+  controller.abort();
+  const { done, steps } = begin(t, {}, undefined, controller);
+  await done;
+  assert.deepEqual(steps, []);
+});
+
+test("legacy Owner saves keep the previous policy until the web edit is reported", { timeout: 2_000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const writes: NonNullable<Scenario["legacyWrites"]> = [];
+  const reports: unknown[] = [];
+  const initialAccess: AccessLike = { dmPolicy: "owner", groupPolicy: "allowlist", dmAllowFrom: [], groups: {} };
+  begin(t, {
+    owner: "old-owner",
+    initialAccess,
+    legacyWrites: writes,
+    reports,
+    policy: { dm_policy: "owner", group_scope: "allowlist", group_allowlist: [], groups: [], updated_at: 1 },
+  }, "old-owner");
+  await setImmediate();
+  assert.ok(scenario.configEvent);
+  await scenario.configEvent("agent.config.dm_policy_changed", { policy: "open" });
+  scenario.owner = "new-owner";
+  await scenario.configEvent("agent.config.owner_changed");
+
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].owner?.memberId, "new-owner");
+  assert.deepEqual(writes[0].access, initialAccess);
+  assert.equal(reports.length, 0);
+
+  t.mock.timers.tick(1_000);
+  await setImmediate();
+  assert.equal(reports.length, 1);
+  assert.equal(scenario.policy?.dm_policy, "open");
+  assert.equal(writes.length, 2);
+  assert.equal(writes[1].owner?.memberId, "new-owner");
+  assert.deepEqual(writes[1].access, { ...initialAccess, dmPolicy: "open" });
 });

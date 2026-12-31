@@ -252,6 +252,7 @@ interface BridgeState {
   memberNames: Map<string, string>;
   ownerSyncTimer?: ReturnType<typeof setInterval>;
   policy: PolicySync;
+  savedAccess?: OpenMaxAccessConfig;
   stopping?: Promise<void>;
 }
 
@@ -291,10 +292,10 @@ function getRestStack(acct: OpenMaxChannelConfig): RestStack {
 }
 
 // ─── Owner persistence (SDK onOwnerBind / onOwnerNameHint callbacks) ─────────
-async function persistOwner(memberId: string, name: string): Promise<void> {
+async function persistOwner(st: BridgeState, memberId: string, name: string): Promise<void> {
   const runtime = getRuntime() as any;
   try {
-    await writeOpenMaxOwner(runtime.config, memberId, name);
+    await writeOpenMaxOwner(runtime.config, memberId, name, st.savedAccess);
     console.log(`[openmax] owner persisted: member_id=${memberId} name="${name}"`);
   } catch (err: any) {
     console.error(`[openmax] owner persist failed: ${err?.message}`);
@@ -303,10 +304,12 @@ async function persistOwner(memberId: string, name: string): Promise<void> {
 
 // The live access policy is already updated when this runs. Persist it so
 // the change survives a restart.
-async function persistAccess(access: OpenMaxAccessConfig): Promise<void> {
+async function persistAccess(st: BridgeState, access: OpenMaxAccessConfig): Promise<void> {
+  // Only an adopted or reported policy is eligible for the next Owner write.
+  st.savedAccess = buildAccessSnapshot(access);
   const runtime = getRuntime() as any;
   try {
-    await writeOpenMaxAccess(runtime.config, access);
+    await writeOpenMaxAccess(runtime.config, access, st.orgConfig.owner);
   } catch (err: any) {
     console.error(`[openmax] access persist failed: ${err?.message}`);
   }
@@ -393,7 +396,7 @@ async function syncOwnerFromCore(st: BridgeState, signal?: AbortSignal): Promise
   // restart) and persist to config.json via the existing owner-write path.
   orgConfig.owner = { member_id: coreOwnerId, name: ownerName };
   console.log(`[openmax] owner synced from core: ${localOwnerId || "(none)"} → ${coreOwnerId}${ownerName ? ` (${ownerName})` : ""}`);
-  await persistOwner(coreOwnerId, ownerName);
+  await persistOwner(st, coreOwnerId, ownerName);
 }
 
 async function syncLiveOwner(st: BridgeState): Promise<void> {
@@ -866,14 +869,14 @@ async function startBridge(acct: OpenMaxChannelConfig, log: any, signal?: AbortS
       loadConfig: () => ({ orgs: { [acct.orgId || ""]: orgConfig } }),
       onOwnerBind: (_slug: string, memberId: string, displayName: string) => {
         orgConfig.owner = { member_id: memberId, name: displayName || "" };
-        void persistOwner(memberId, displayName);
+        void persistOwner(st, memberId, displayName);
       },
       onOwnerNameHint: (_orgId: string, name: string) => {
         // Defensive: the SDK only emits the hint for a bound owner, but never
         // persist a name without a member_id (it would drop the binding).
         if (!orgConfig.owner?.member_id || !name) return;
         orgConfig.owner.name = name;
-        void persistOwner(orgConfig.owner.member_id, name);
+        void persistOwner(st, orgConfig.owner.member_id, name);
       },
       // agent.config.* platform events (page/admin policy edits + owner_changed).
       // The SDK classifies + target-checks the frame and hands us {event,data};
@@ -908,7 +911,7 @@ async function startBridge(acct: OpenMaxChannelConfig, log: any, signal?: AbortS
     setAccess: (access) => { orgConfig.access = access; },
     getServerPolicy: () => policyHttp.getForOrg(orgConfig.org_id, policyPath("policy")),
     putReportedPolicy: (payload) => policyHttp.putForOrg(orgConfig.org_id, policyPath("reported-policy"), payload),
-    persistAccess,
+    persistAccess: (access) => persistAccess(st, access),
     cancelRequests: () => policyRequests.abort(),
     log: (message) => logger.info(`[openmax] ${message}`),
     warn: (message) => logger.warn(`[openmax] ${message}`),
@@ -924,6 +927,7 @@ async function startBridge(acct: OpenMaxChannelConfig, log: any, signal?: AbortS
     orgConfig,
     memberNames: new Map(),
     policy,
+    savedAccess: acct.access === undefined ? undefined : buildAccessSnapshot(acct.access),
   };
   try {
     await syncStartupOwner(st, tokenManager, logger, signal);
@@ -945,7 +949,6 @@ async function startBridge(acct: OpenMaxChannelConfig, log: any, signal?: AbortS
     // Reconcile policy with cws-comm AFTER the owner pull, on the same 5-min
     // cadence. Also the recovery path for edits missed while offline: the
     // server's stored policy wins whenever we have not seen it before.
-    // Keep writes sequential for hosts whose legacy writer replaces the config.
     void syncLiveOwner(st).then(() => policy.reconcile());
   }, ORG_SYNC_INTERVAL_MS);
   st.ownerSyncTimer.unref?.();
