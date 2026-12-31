@@ -39,6 +39,7 @@ function launch(host, options, onLine) {
     env: {
       PATH: process.env.PATH,
       LANG: "C.UTF-8",
+      HOME: options.directory,
       OPENCLAW_HOME: options.directory,
       OPENCLAW_STATE_DIR: options.directory,
       OPENCLAW_CONFIG_PATH: options.configFile,

@@ -1,8 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 
-// Pure, dependency-free helpers shared by the plugin and its unit tests.
-// Keep this module import-free — it must run under `node --test` without the
-// OpenClaw host or the SDK present.
+// Helpers shared by the plugin and its unit tests. This module runs under
+// `node --test` without importing the OpenClaw host or the OpenMax SDK.
 
 // ─── Inbound context building (aligned with zylos formatInboundForC4) ────────
 // The consumer is an LLM reading raw text, not an XML parser: only `<`/`>` are
@@ -690,8 +689,9 @@ async function reportAgentPolicy(
 }
 
 const POLICY_DEBOUNCE_MS = 1_000;
-const POLICY_RETRY_MS = 2_000;
-const POLICY_DRAIN_TIMEOUT_MS = 5_000;
+export const ORG_SYNC_INTERVAL_MS = 5 * 60 * 1000;
+const POLICY_INITIAL_RETRY_MS = 2_000;
+const POLICY_DRAIN_TIMEOUT_MS = 3_000;
 
 type AccessEvent = { event: string; data: unknown };
 
@@ -707,6 +707,7 @@ export class PolicySync {
   private options: PolicySyncOptions;
   private chain: Promise<void> = Promise.resolve();
   private timer?: ReturnType<typeof setTimeout>;
+  private retryMs = POLICY_INITIAL_RETRY_MS;
   private baseline = false;
   private pending: AccessEvent[] = [];
   private revision = 0;
@@ -725,12 +726,13 @@ export class PolicySync {
     if (!result.applied) return result;
     if (!this.baseline) this.pending.push({ event, data: structuredClone(data) });
     this.revision++;
+    this.retryMs = POLICY_INITIAL_RETRY_MS;
     this.schedule(POLICY_DEBOUNCE_MS, true);
     return result;
   }
 
   reconcile(): Promise<void> {
-    if (this.closed || this.drain) return Promise.resolve();
+    if (this.closed || this.drain || this.timer) return Promise.resolve();
     return this.enqueue();
   }
 
@@ -738,9 +740,15 @@ export class PolicySync {
     this.chain = this.chain.then(() => this.round()).catch((error: unknown) => {
       if (this.closed) return;
       this.options.warn?.(`policy sync failed: ${error instanceof Error ? error.message : String(error)}`);
-      this.schedule(POLICY_RETRY_MS);
+      this.scheduleRetry();
     });
     return this.chain;
+  }
+
+  private scheduleRetry(): void {
+    if (this.closed || this.drain || this.timer) return;
+    this.schedule(this.retryMs);
+    this.retryMs = Math.min(this.retryMs * 2, ORG_SYNC_INTERVAL_MS);
   }
 
   private schedule(ms: number, debounce = false): void {
@@ -792,8 +800,11 @@ export class PolicySync {
         if (!this.timer || this.drain) await this.report();
       } else if (!hasPolicy) {
         await this.report();
-      } else if (policyFingerprint(local) !== this.marker.localFingerprint) {
-        await this.options.persistAccess(buildAccessSnapshot(access));
+      } else {
+        this.retryMs = POLICY_INITIAL_RETRY_MS;
+        if (policyFingerprint(local) !== this.marker.localFingerprint) {
+          await this.options.persistAccess(buildAccessSnapshot(access));
+        }
       }
       return;
     }
@@ -801,6 +812,7 @@ export class PolicySync {
     if (decision.action === "push" || decision.action === "seed") {
       await this.report();
     } else {
+      this.retryMs = POLICY_INITIAL_RETRY_MS;
       this.marker = decision.marker;
       if (decision.access) {
         this.options.setAccess(decision.access);
@@ -828,11 +840,13 @@ export class PolicySync {
     });
     if (this.closed) return;
     if (outcome.action === "failed") {
-      this.schedule(this.revision !== revision ? POLICY_DEBOUNCE_MS : POLICY_RETRY_MS);
+      if (this.revision === revision) this.scheduleRetry();
+      else this.schedule(POLICY_DEBOUNCE_MS);
       return;
     }
 
     this.reported = revision;
+    this.retryMs = POLICY_INITIAL_RETRY_MS;
     this.marker = outcome.marker;
     try {
       const server = await this.readPolicy();
@@ -841,7 +855,7 @@ export class PolicySync {
     } catch (error) {
       if (this.closed) return;
       this.options.warn?.(`policy report saved, but reading its marker failed: ${error}`);
-      this.schedule(POLICY_RETRY_MS);
+      this.scheduleRetry();
     }
     if (!this.closed && revision === this.revision) await this.options.persistAccess(access);
     if (revision !== this.revision) this.schedule(POLICY_DEBOUNCE_MS);
@@ -861,7 +875,7 @@ export class PolicySync {
       while (!this.closed && this.revision !== this.reported) {
         const reported = this.reported;
         await this.round();
-        if (this.reported === reported && !this.closed) await delay(POLICY_RETRY_MS, undefined, { signal: timeout.signal });
+        if (this.reported === reported && !this.closed) await delay(this.retryMs, undefined, { signal: timeout.signal });
       }
     });
     try {

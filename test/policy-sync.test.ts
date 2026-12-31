@@ -175,6 +175,30 @@ test("failed report does not persist or pull and retries the edit", async (t) =>
   assert.equal((await fake.read()).dm_policy, "open");
 });
 
+test("backs off to the reconcile interval when reads succeed but seeding keeps failing", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const fake = server(false);
+  const account = plugin(t, fake);
+  const attempts: number[] = [];
+  fake.beforeReport = async () => {
+    attempts.push(Date.now());
+    throw new Error("PUT unavailable");
+  };
+  await account.policy.reconcile();
+  assert.equal(attempts.length, 1);
+  for (const gap of [2, 4, 8, 16, 32, 64, 128, 256, 300, 300]) {
+    const count = attempts.length;
+    t.mock.timers.tick(gap * 1_000 - 1);
+    await setImmediate();
+    assert.equal(attempts.length, count);
+    t.mock.timers.tick(1);
+    await setImmediate();
+    assert.equal(attempts.length, count + 1);
+    assert.equal(attempts[count] - attempts[count - 1], gap * 1_000);
+  }
+  assert.equal(fake.reports.length, 0);
+});
+
 for (const succeeds of [false, true]) {
   test(`reports a new edit received while the prior report is in flight (prior success: ${succeeds})`, async (t) => {
     const fake = server();
@@ -232,7 +256,9 @@ test("shutdown bounds a stuck report and discards the unconfirmed local edit on 
   };
   account.cancelled.signal.addEventListener("abort", blocked.resolve, { once: true });
   account.dm("open");
+  const started = performance.now();
   await account.policy.stop();
+  assert.ok(performance.now() - started < 4_000, "drain exceeded its three-second budget");
   assert.equal(fake.attempts.length, 1);
   assert.equal(fake.reports.length, 0);
   assert.equal((await fake.read()).dm_policy, "owner");

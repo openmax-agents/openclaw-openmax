@@ -28,6 +28,7 @@ import {
 // in helpers.ts so they run under `node --test` without the OpenClaw host.
 import {
   type ContextBlocks,
+  ORG_SYNC_INTERVAL_MS,
   PolicySync,
   buildAccessSnapshot,
   buildInboundBody,
@@ -260,8 +261,6 @@ interface BridgeState {
 // `owner-config-sync` task (comm-bridge.js periodicSync) — it also lets the
 // display_name hydrate once member_id is written back if the WS-open barrier
 // missed it. The SDK arms no owner timer of its own.
-const OWNER_SYNC_INTERVAL_MS = 5 * 60 * 1000;
-
 let state: BridgeState | null = null;
 
 // REST-only stack for processes without a running gateway bridge (e.g.
@@ -954,7 +953,7 @@ async function startBridge(acct: OpenMaxChannelConfig, log: any, signal?: AbortS
     // server's stored policy wins whenever we have not seen it before.
     // Keep writes sequential for hosts whose legacy writer replaces the config.
     void syncLiveOwner(st).then(() => policy.reconcile());
-  }, OWNER_SYNC_INTERVAL_MS);
+  }, ORG_SYNC_INTERVAL_MS);
   st.ownerSyncTimer.unref?.();
   return st;
 }
