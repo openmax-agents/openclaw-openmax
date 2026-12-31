@@ -137,9 +137,14 @@ function readOptionalFile(file: string): string | undefined {
 function readKv(file: string): Record<string, string> {
   const raw = readOptionalFile(file);
   if (raw === undefined) return {};
-  const kv = JSON.parse(raw);
-  if (!kv || typeof kv !== "object" || Array.isArray(kv)) throw new Error("Invalid kv.json");
-  return kv;
+  try {
+    const kv = JSON.parse(raw);
+    if (kv && typeof kv === "object" && !Array.isArray(kv)) return kv;
+  } catch {
+    // File read errors propagate above. Only invalid contents are recoverable.
+  }
+  console.error(`[openmax] invalid KV contents in ${file} (treating as empty)`);
+  return {};
 }
 
 function migrateInboxLedger(file: string, orgId: string): void {

@@ -19,12 +19,8 @@
   ],
   "author": "Coco AI (https://github.com/coco-xyz)",
   "openclaw": {
-    "install": {
-      "minHostVersion": ">=2026.3.7"
-    },
-    "compat": {
-      "pluginApi": ">=2026.3.7"
-    }
+    "install": { "minHostVersion": ">=2026.3.7" },
+    "compat": { "pluginApi": ">=2026.3.7" }
   },
   "dependencies": {
     "@openmaxai/openmax-agent-sdk": "https://codeload.github.com/openmaxai/openmax-agent-sdk/tar.gz/389afa1401ffc0e472994650a7cb55ff3ca7ac83"

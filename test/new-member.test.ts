@@ -153,6 +153,21 @@ test("clears the migrated ledger and catches up the first DM after Owner sync", 
   assert.equal(kv["inbox-default.json"], undefined);
 });
 
+test("a truncated KV is rebuilt and the waiting first DM gets a reply", async (t) => {
+  const h = await harness(t, { localOwner: true });
+  h.seed();
+  fs.writeFileSync(h.kv, "{");
+  const id = h.server.dm(ownerId, "waiting before startup", { live: false });
+  h.start();
+  await until(() => h.server.replies.length === 1, "reply after rebuilding KV");
+  assert.equal(h.found("dispatch").length, 1);
+  assert.equal(h.found("dispatch")[0].value, String(id));
+  assert.equal(h.server.replies[0].text, "fixture reply");
+  assert.equal(fs.existsSync(h.marker), false);
+  const kv = JSON.parse(fs.readFileSync(h.kv, "utf8"));
+  assert.equal(typeof kv[`inbox-${orgId}.json`], "string");
+});
+
 for (const kind of ["wrong member", "positive watermark", "invalid marker"] as const) {
   test(`${kind} does not replay previous DMs`, async (t) => {
     const h = await harness(t, { localOwner: true });
@@ -286,35 +301,35 @@ test("replacement waits for the old SDK bridge to save and the wait can be cance
   await until(() => h.found("sync").length > 0, "old bridge inbox seek");
   await until(() => fs.existsSync(h.session), "old bridge cursor persisted");
   const held = deferred();
-  const entered = deferred();
   const stop = CwsAgentBridge.prototype.stop;
   let first = true;
   t.mock.method(CwsAgentBridge.prototype, "stop", async function (this: CwsAgentBridge) {
     if (first) {
       first = false;
-      entered.resolve();
       await held.promise;
     }
     return stop.call(this);
   });
-  t.after(() => held.resolve());
-  old.controller.abort();
-  await entered.promise;
-  h.seed();
-  const cancelled = h.start();
-  cancelled.controller.abort();
-  await cancelled.done;
-  assert.ok(fs.existsSync(h.marker));
-  const replacement = h.start();
-  await delay(0);
-  assert.equal(h.found("status").length, 0);
-  assert.equal(h.found("ticket").length, 1);
-  held.resolve();
+  try {
+    old.controller.abort();
+    await until(() => !first, "old bridge entered stop");
+    h.seed();
+    const cancelled = h.start();
+    cancelled.controller.abort();
+    await cancelled.done;
+    assert.ok(fs.existsSync(h.marker));
+    h.start();
+    await delay(200);
+    assert.equal(h.found("status").length, 0);
+    assert.equal(h.found("ticket").length, 1);
+    assert.ok(fs.existsSync(h.marker));
+  } finally {
+    held.resolve();
+  }
   await old.done;
   await until(() => h.server.replies.length === 1, "replacement replayed DM");
   assert.equal(h.found("dispatch")[0].value, String(before));
   assert.equal(h.found("dispatch").length, 1);
-  replacement.controller.abort();
 });
 
 test("temporary storage leaves the marker alone and does not opt in to durable delivery", async (t) => {
