@@ -104,10 +104,12 @@ async function legacyReload(host, source, baseline = false) {
         });
         context.start();
         await ready(context);
+        const editTime = performance.now();
         edit(context, "dm_policy_changed", { policy: "owner" });
         if (baseline) {
           await context.until(() => context.account().access?.dmPolicy === "owner", "baseline applied event locally");
           await ready(context, 2);
+          await delay(Math.max(0, 4_000 - (performance.now() - editTime)), undefined, { signal: context.signal });
           assert.equal(server.read().dm_policy, "open", "v1.2.1 unexpectedly fixed reporting");
           assert.equal(server.reports.length, 0);
           return;

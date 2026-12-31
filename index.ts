@@ -244,6 +244,7 @@ async function downloadAttachments(st: BridgeState, core: any, attachments: any[
 
 // ─── Bridge state ────────────────────────────────────────────
 interface BridgeState {
+  hostConfig: object;
   bridge: any;
   http: any;
   as: any;
@@ -257,6 +258,7 @@ interface BridgeState {
 }
 
 let state: BridgeState | null = null;
+const savedOwners = new WeakMap<object, NonNullable<OpenMaxChannelConfig["owner"]>>();
 
 // REST-only stack for processes without a running gateway bridge (e.g.
 // `openclaw message send` runs the plugin in a fresh CLI process). Outbound is
@@ -296,6 +298,7 @@ async function persistOwner(st: BridgeState, memberId: string, name: string): Pr
   const runtime = getRuntime() as any;
   try {
     await writeOpenMaxOwner(runtime.config, memberId, name, st.savedAccess);
+    savedOwners.set(st.hostConfig, { memberId, name });
     console.log(`[openmax] owner persisted: member_id=${memberId} name="${name}"`);
   } catch (err: any) {
     console.error(`[openmax] owner persist failed: ${err?.message}`);
@@ -757,7 +760,7 @@ async function syncStartupOwner(
   }
 }
 
-async function startBridge(acct: OpenMaxChannelConfig, log: any, signal?: AbortSignal): Promise<BridgeState> {
+async function startBridge(hostConfig: object, acct: OpenMaxChannelConfig, log: any, signal?: AbortSignal): Promise<BridgeState> {
   signal?.throwIfAborted();
   // The SDK http client logs full RPC responses (incl. the token-exchange
   // response carrying JWT + refresh token) unless COCO_RPC_LOG=0. Default it
@@ -911,7 +914,10 @@ async function startBridge(acct: OpenMaxChannelConfig, log: any, signal?: AbortS
     setAccess: (access) => { orgConfig.access = access; },
     getServerPolicy: () => policyHttp.getForOrg(orgConfig.org_id, policyPath("policy")),
     putReportedPolicy: (payload) => policyHttp.putForOrg(orgConfig.org_id, policyPath("reported-policy"), payload),
-    persistAccess: (access) => persistAccess(st, access),
+    persistAccess: async (access) => {
+      if (signal?.aborted && state !== st) return;
+      await persistAccess(st, access);
+    },
     cancelRequests: () => policyRequests.abort(),
     log: (message) => logger.info(`[openmax] ${message}`),
     warn: (message) => logger.warn(`[openmax] ${message}`),
@@ -920,6 +926,7 @@ async function startBridge(acct: OpenMaxChannelConfig, log: any, signal?: AbortS
   // state must be live before start(): inbound frames can arrive as soon as the
   // WS opens, and deliverInbound reads the module singleton.
   const st: BridgeState = {
+    hostConfig,
     bridge,
     http,
     as: new AsService(http),
@@ -1038,7 +1045,9 @@ const openMaxChannel = {
   },
   gateway: {
     startAccount: async (ctx: any) => {
-      const acct = resolveOpenMaxConfig(ctx.cfg);
+      const owner = savedOwners.get(ctx.cfg);
+      const configured = resolveOpenMaxConfig(ctx.cfg);
+      const acct = owner ? { ...configured, owner } : configured;
       ctx.setStatus?.({ accountId: ctx.accountId || ACCOUNT_ID });
       const signal: AbortSignal | undefined = ctx.abortSignal;
       if (signal?.aborted) return;
@@ -1050,7 +1059,7 @@ const openMaxChannel = {
       let st: BridgeState | null = null;
       try {
         if (acct.coreUrl && acct.wsUrl && acct.agentToken && acct.orgId) {
-          const starting = startBridge(acct, ctx.log, signal);
+          const starting = startBridge(ctx.cfg, acct, ctx.log, signal);
           // The SDK has no abortable REST API. Let the account exit promptly,
           // while startBridge guards each step before it can connect or persist.
           try {

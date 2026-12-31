@@ -345,7 +345,7 @@ export function writeOpenMaxAccess(
 //
 // The fix is to read before writing, and to give the server the last word when
 // it has one. `decideReconcile` is the whole decision, kept pure and total so
-// each branch is testable; `reconcileAgentPolicy` sequences the I/O through
+// each branch is testable; `PolicySync` sequences the I/O through
 // injected callbacks. There is deliberately NO path from a failed read to a
 // PUT: if we cannot see the server's state we cannot know what we would erase.
 
@@ -569,18 +569,13 @@ export function dropGroupFromReport(payload: ReportedPolicyPayload, conversation
   };
 }
 
-export interface ReconcileDeps {
-  /** The live access record the SDK gate reads. */
-  localAccess: AccessLike;
-  marker: ReconcileMarker;
+interface PolicyTransport {
   /** GET /agents/{memberId}/policy. Throwing (or answering with a non-object)
    *  aborts the round — it must never fall through to a PUT. */
   getServerPolicy: () => Promise<ServerPolicySnapshot | null | undefined>;
   /** PUT /agents/{memberId}/reported-policy. Rejections should carry `status`
    *  (HTTP code) and, where available, `body` — both feed the 4xx triage. */
   putReportedPolicy: (payload: ReportedPolicyPayload) => Promise<unknown>;
-  /** Install an adopted server policy: live for the gate, and durably. */
-  adoptAccess: (access: AccessLike) => Promise<void> | void;
   log?: (message: string) => void;
   warn?: (message: string) => void;
 }
@@ -609,48 +604,8 @@ function errorText(err: any): string {
   return parts.filter(Boolean).join(" | ");
 }
 
-/** One reconcile round: read the server, decide, then act. Never throws. */
-export async function reconcileAgentPolicy(deps: ReconcileDeps): Promise<ReconcileOutcome> {
-  const log = deps.log || (() => {});
-  const warn = deps.warn || (() => {});
-
-  let server: ServerPolicySnapshot | null | undefined;
-  try {
-    server = await deps.getServerPolicy();
-  } catch (err: any) {
-    // Deliberate dead end. A push from here is what erased the server's
-    // allowlist: unreadable server state means unknown blast radius.
-    warn(`policy reconcile: reading server policy failed (${errorText(err)}) — not reporting this round`);
-    return { action: "skipped", reason: "server read failed", marker: deps.marker, puts: 0 };
-  }
-  if (!server || typeof server !== "object") {
-    warn("policy reconcile: server policy response was not an object — not reporting this round");
-    return { action: "skipped", reason: "unreadable server response", marker: deps.marker, puts: 0 };
-  }
-
-  const decision = decideReconcile(deps.localAccess, server, deps.marker);
-
-  if (decision.action === "noop") {
-    log(`policy reconcile: ${decision.reason}`);
-    return { action: "noop", reason: decision.reason, marker: decision.marker, puts: 0 };
-  }
-
-  if (decision.action === "adopt") {
-    try {
-      await deps.adoptAccess(decision.access!);
-    } catch (err: any) {
-      warn(`policy reconcile: adopting server policy failed (${errorText(err)})`);
-      return { action: "failed", reason: "adopt failed", marker: deps.marker, puts: 0 };
-    }
-    log(`policy reconcile: ${decision.reason}`);
-    return { action: "adopt", reason: decision.reason, marker: decision.marker, puts: 0 };
-  }
-
-  return reportAgentPolicy(deps, decision);
-}
-
 async function reportAgentPolicy(
-  deps: Pick<ReconcileDeps, "putReportedPolicy" | "marker" | "log" | "warn">,
+  deps: Pick<PolicyTransport, "putReportedPolicy" | "log" | "warn"> & { marker: ReconcileMarker },
   decision: ReconcileDecision,
 ): Promise<ReconcileOutcome> {
   const log = deps.log || (() => {});
@@ -705,7 +660,7 @@ const POLICY_DRAIN_TIMEOUT_MS = 3_000;
 
 type AccessEvent = { event: string; data: unknown };
 
-interface PolicySyncOptions extends Pick<ReconcileDeps, "getServerPolicy" | "putReportedPolicy" | "log" | "warn"> {
+interface PolicySyncOptions extends PolicyTransport {
   getAccess: () => AccessLike;
   setAccess: (access: AccessLike) => void;
   persistAccess: (access: AccessLike) => Promise<void>;
@@ -802,6 +757,9 @@ export class PolicySync {
       const access = hasPolicy ? serverPolicyToAccess(server, local) : local;
       this.marker = { serverUpdatedAt: normalizeUpdatedAt(server.updated_at), localFingerprint: policyFingerprint(access) };
       this.baseline = true;
+      if (hasPolicy && policyFingerprint(local) !== this.marker.localFingerprint) {
+        this.options.log?.("policy reconcile: adopting server policy at startup");
+      }
       for (const { event, data } of this.pending) applyConfigEvent(access, event, data);
       this.pending = [];
       this.options.setAccess(access);
@@ -825,6 +783,7 @@ export class PolicySync {
       this.retryMs = POLICY_INITIAL_RETRY_MS;
       this.marker = decision.marker;
       if (decision.access) {
+        this.options.log?.(`policy reconcile: ${decision.reason}`);
         this.options.setAccess(decision.access);
         await this.options.persistAccess(buildAccessSnapshot(decision.access));
       }

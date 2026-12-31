@@ -28,7 +28,7 @@ function server(stored = true) {
     attempts, reports, calls,
     read: async () => structuredClone(policy),
     beforeRead: async () => {},
-    beforeReport: async () => {},
+    beforeReport: async (_payload: ReportedPolicyPayload) => {},
     async getPolicy() {
       calls.push("GET");
       await fake.beforeRead();
@@ -37,7 +37,7 @@ function server(stored = true) {
     async report(payload: ReportedPolicyPayload) {
       calls.push("PUT");
       attempts.push(structuredClone(payload));
-      await fake.beforeReport();
+      await fake.beforeReport(payload);
       reports.push(structuredClone(payload));
       policy = { ...structuredClone(payload), updated_at: Number(policy.updated_at) + 1 };
     },
@@ -309,4 +309,39 @@ test("shutdown bounds a stuck report and discards the unconfirmed local edit on 
   const restarted = plugin(t, fake);
   await restarted.policy.reconcile();
   assert.equal(restarted.live().dmPolicy, "owner");
+});
+
+test("a named group rejection triggers only one retry with that group removed", async (t) => {
+  const fake = server();
+  const account = plugin(t, fake);
+  await account.policy.reconcile();
+  account.policy.apply("agent.config.group_allowlist_changed", {
+    action: "add", conversation_ids: ["departed-group"],
+  });
+  fake.beforeReport = async (payload) => {
+    const group = payload.group_allowlist.includes("departed-group") ? "departed-group" : "retained-group";
+    throw Object.assign(new Error(`group ${group}: not found`), { status: 404 });
+  };
+  await until(() => fake.attempts.length >= 2);
+  assert.equal(fake.attempts.length, 2);
+  assert.deepEqual(fake.attempts[1].group_allowlist, ["retained-group"]);
+  assert.deepEqual(fake.attempts[1].groups.map((group) => group.conversation_id), ["retained-group"]);
+  assert.equal(fake.reports.length, 0);
+});
+
+test("a 404 without a named group backs off without pruning the report", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fake = server();
+  const account = plugin(t, fake);
+  await account.policy.reconcile();
+  fake.beforeReport = async () => { throw Object.assign(new Error("404 page not found"), { status: 404 }); };
+  account.dm("open");
+  t.mock.timers.tick(1_000);
+  await setImmediate();
+  assert.equal(fake.attempts.length, 1);
+  assert.equal(fake.reports.length, 0);
+  fake.beforeReport = async () => {};
+  t.mock.timers.tick(2_000);
+  await setImmediate();
+  assert.deepEqual(fake.reports, [{ ...initialPolicy, dm_policy: "open" }]);
 });

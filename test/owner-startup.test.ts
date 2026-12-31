@@ -17,11 +17,14 @@ interface Scenario {
   missingMemberId?: boolean;
   policy?: { dm_policy: string; group_scope: string; group_allowlist: string[]; groups: unknown[]; updated_at: number };
   reports?: unknown[];
+  policyRead?: () => Promise<void>;
+  usePolicyFetch?: boolean;
   legacyWrites?: Array<{ owner?: { memberId?: string }; access?: AccessLike }>;
   initialAccess?: AccessLike;
   configEvent?: (event: string, data?: unknown) => Promise<void>;
   invalidMember?: boolean;
   waitForStart?: Promise<void>;
+  bindOwner?: (memberId: string, name: string) => void;
   liveOwner?: () => string | undefined;
 }
 
@@ -36,6 +39,7 @@ const sdk = {
       scenario.steps.push("start");
       const org = this.options.orgConfigs[0];
       scenario.configEvent = (event, data = {}) => this.options.callbacks.onConfigEvent(org, { event, data });
+      scenario.bindOwner = (memberId, name) => this.options.callbacks.onOwnerBind(org.org_id, memberId, name);
       scenario.liveOwner = () => org.owner.member_id;
       await scenario.waitForStart;
       void this.options.tokenManager.getWsTicket(org.org_id).then(
@@ -46,10 +50,16 @@ const sdk = {
     async stop() { scenario.steps.push("stop"); }
   },
   CwsHttpClient: class {
+    options: { fetch?: typeof fetch };
+    constructor(options: { fetch?: typeof fetch }) { this.options = options; }
     apiPath(path: string) { return path; }
     async getForOrg(orgId: string, path: string) {
       assert.equal(orgId, "org");
-      if (path.endsWith("/policy")) return scenario.policy ?? { dm_policy: "owner", updated_at: 1 };
+      if (path.endsWith("/policy")) {
+        await scenario.policyRead?.();
+        if (scenario.usePolicyFetch) return (await this.options.fetch!("http://127.0.0.1" + path)).json();
+        return scenario.policy ?? { dm_policy: "owner", updated_at: 1 };
+      }
       scenario.steps.push(`read:${path}`);
       if (path !== "/members/self") return { display_name: "Owner" };
       await scenario.waitForMember;
@@ -167,7 +177,7 @@ function begin(t: TestContext, options: Omit<Scenario, "steps">, localOwner?: st
       rmSync(dir, { force: true, recursive: true });
     }
   });
-  return { controller, done, steps };
+  return { controller, done, steps, cfg, gateway };
 }
 
 for (const cached of [false, true]) {
@@ -400,4 +410,70 @@ test("legacy Owner saves keep the previous policy until the web edit is reported
   assert.equal(writes.length, 3);
   assert.equal(writes[2].owner?.memberId, "latest-owner");
   assert.deepEqual(writes[2].access, { ...initialAccess, dmPolicy: "open" });
+});
+
+for (const reuseConfig of [true, false]) {
+  test(`first-DM Owner binding follows config identity on account restart (reuse: ${reuseConfig})`, { timeout: 1_000 }, async (t) => {
+    const { controller, done, steps, cfg, gateway } = begin(t, {});
+    await setImmediate();
+    assert.ok(scenario.bindOwner);
+    scenario.bindOwner("alice", "Alice");
+    await setImmediate();
+    assert.ok(steps.includes("write:alice:none"));
+    controller.abort();
+    await done;
+
+    const next = new AbortController();
+    const restarted = gateway.startAccount({ cfg: reuseConfig ? cfg : structuredClone(cfg), abortSignal: next.signal });
+    try {
+      await setImmediate();
+      assert.equal(steps.at(-1), reuseConfig ? "connect:alice" : "connect:");
+    } finally {
+      next.abort();
+      await restarted;
+    }
+  });
+}
+
+test("a cancelled startup does not persist a late policy response", { timeout: 1_000 }, async (t) => {
+  const pending = deferred();
+  const reads = deferred();
+  const { controller, done, steps } = begin(t, {
+    policyRead: () => {
+      reads.resolve();
+      return pending.promise;
+    },
+    policy: { dm_policy: "open", group_scope: "allowlist", group_allowlist: [], groups: [], updated_at: 1 },
+  });
+  t.after(pending.resolve);
+  await reads.promise;
+  controller.abort();
+  await done;
+  pending.resolve();
+  await setImmediate();
+  assert.ok(!steps.includes("write-access:none"));
+  assert.ok(!steps.includes("start"));
+});
+
+test("a stuck startup policy request is aborted and the account connects", { timeout: 1_000 }, async (t) => {
+  const timeout = new AbortController();
+  const requested = deferred();
+  const timeoutCall = t.mock.method(AbortSignal, "timeout", () => timeout.signal);
+  const fetchCall = t.mock.method(globalThis, "fetch", (_url, init?: RequestInit) => {
+    const signal = init?.signal;
+    assert.ok(signal);
+    requested.resolve();
+    return new Promise<Response>((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  });
+  const { steps } = begin(t, { usePolicyFetch: true });
+  await requested.promise;
+  assert.deepEqual(timeoutCall.mock.calls.map(({ arguments: args }) => args), [[4_000]]);
+  assert.equal(fetchCall.mock.callCount(), 1);
+  assert.ok(!steps.includes("start"));
+  timeout.abort();
+  await setImmediate();
+  assert.ok(steps.includes("connect:"));
+  assert.ok(!steps.includes("write-access:none"));
 });
