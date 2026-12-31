@@ -231,14 +231,18 @@ test("abort during retry clears the delay and exits without connecting", async (
   assert.ok(!steps.includes("start"));
 });
 
-test("abort exits while the member request is pending and discards its result", async (t) => {
+test("abort exits while the member request is pending and discards its result", { timeout: 1_000 }, async (t) => {
   const member = deferred();
+  t.signal.addEventListener("abort", member.resolve, { once: true });
   const { controller, done, steps } = begin(t, { waitForMember: member.promise, owner: "server-owner" });
   await setImmediate();
   assert.equal(steps.at(-1), "read:/members/self");
-  controller.abort();
-  await done;
-  member.resolve();
+  try {
+    controller.abort();
+    await done;
+  } finally {
+    member.resolve();
+  }
   await setImmediate();
   assert.ok(!steps.some((step) => step === "start" || step.startsWith("write:")));
 });
@@ -390,4 +394,10 @@ test("legacy Owner saves keep the previous policy until the web edit is reported
   assert.equal(writes.length, 2);
   assert.equal(writes[1].owner?.memberId, "new-owner");
   assert.deepEqual(writes[1].access, { ...initialAccess, dmPolicy: "open" });
+
+  scenario.owner = "latest-owner";
+  await scenario.configEvent("agent.config.owner_changed");
+  assert.equal(writes.length, 3);
+  assert.equal(writes[2].owner?.memberId, "latest-owner");
+  assert.deepEqual(writes[2].access, { ...initialAccess, dmPolicy: "open" });
 });

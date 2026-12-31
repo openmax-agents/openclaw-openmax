@@ -927,7 +927,6 @@ async function startBridge(acct: OpenMaxChannelConfig, log: any, signal?: AbortS
     orgConfig,
     memberNames: new Map(),
     policy,
-    savedAccess: acct.access === undefined ? undefined : buildAccessSnapshot(acct.access),
   };
   try {
     await syncStartupOwner(st, tokenManager, logger, signal);
