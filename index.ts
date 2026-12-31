@@ -48,18 +48,18 @@ function getRuntime(): PluginRuntime {
 }
 
 let _dataDirWarned = false;
-function getDataDir(): string {
+function getDataDir(): { dir: string; persistent: boolean } {
   const runtime = getRuntime() as any;
   // runtime.state.resolveStateDir() is the supported persistent-state surface;
   // dataDir is kept as a fallback for older OpenClaw builds. tmpdir is a last
   // resort only — it would lose the inbox-ledger dedupe state on reboot.
   const baseDir = runtime.state?.resolveStateDir?.() || runtime.dataDir;
-  if (baseDir) return path.join(baseDir, "plugins", "openclaw-openmax");
+  if (baseDir) return { dir: path.join(baseDir, "plugins", "openclaw-openmax"), persistent: true };
   if (!_dataDirWarned) {
     console.warn("[openmax] no persistent state dir available, falling back to os.tmpdir()");
     _dataDirWarned = true;
   }
-  return path.join(os.tmpdir(), "openclaw-openmax");
+  return { dir: path.join(os.tmpdir(), "openclaw-openmax"), persistent: false };
 }
 
 // ─── Types ───────────────────────────────────────────────────
@@ -125,14 +125,50 @@ function readJson(file: string): any {
   }
 }
 
-function writeJson(file: string, value: any): void {
+function readOptionalFile(file: string): string | undefined {
   try {
-    // 0700/0600 — kv.json holds cached JWT/refresh tokens. tmp+rename keeps a
-    // crash mid-write from truncating the ledger/token store.
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    const tmp = `${file}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
-    fs.renameSync(tmp, file);
+    return fs.readFileSync(file, "utf8");
+  } catch (err: any) {
+    if (err?.code !== "ENOENT") throw err;
+    return undefined;
+  }
+}
+
+function readKv(file: string): Record<string, string> {
+  const raw = readOptionalFile(file);
+  if (raw === undefined) return {};
+  try {
+    const kv = JSON.parse(raw);
+    if (kv && typeof kv === "object" && !Array.isArray(kv)) return kv;
+  } catch {
+    // File read errors propagate above. Only invalid contents are recoverable.
+  }
+  console.error(`[openmax] invalid KV contents in ${file} (treating as empty)`);
+  return {};
+}
+
+function migrateInboxLedger(file: string, orgId: string): void {
+  const kv = readKv(file);
+  const key = `inbox-${orgId}.json`;
+  if (kv["inbox-default.json"] === undefined || kv[key] !== undefined) return;
+  kv[key] = kv["inbox-default.json"];
+  delete kv["inbox-default.json"];
+  writeJsonAtomic(file, kv);
+  console.log(`[openmax] migrated inbox-default.json → ${key}`);
+}
+
+function writeJsonAtomic(file: string, value: unknown): void {
+  // kv.json holds cached credentials. Rename keeps the previous file intact
+  // if writing its replacement fails.
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+
+function writeJson(file: string, value: unknown): void {
+  try {
+    writeJsonAtomic(file, value);
   } catch (err: any) {
     console.error(`[openmax] write ${file} failed: ${err?.message}`);
   }
@@ -146,9 +182,9 @@ function fileStorage(file: string) {
       return Object.prototype.hasOwnProperty.call(kv, key) ? kv[key] : null;
     },
     async set(key: string, value: string): Promise<void> {
-      const kv = readJson(file) || {};
+      const kv = readKv(file);
       kv[key] = value;
-      writeJson(file, kv);
+      writeJsonAtomic(file, kv);
     },
   };
 }
@@ -161,7 +197,7 @@ let _mentionRegistry: any = null;
 function getMentionRegistry(): any {
   if (!_mentionRegistry) {
     _mentionRegistry = createMentionRegistry({
-      storage: fileStorage(path.join(getDataDir(), "kv.json")),
+      storage: fileStorage(path.join(getDataDir().dir, "kv.json")),
       log: (...a: any[]) => console.log("[openmax]", ...a),
     });
   }
@@ -254,10 +290,13 @@ interface BridgeState {
   ownerSyncTimer?: ReturnType<typeof setInterval>;
   policy: PolicySync;
   savedAccess?: OpenMaxAccessConfig;
+  starting?: Promise<void>;
   stopping?: Promise<void>;
+  stopped?: boolean;
 }
 
 let state: BridgeState | null = null;
+let stoppingBridge: Promise<void> | undefined;
 const savedOwners = new WeakMap<object, NonNullable<OpenMaxChannelConfig["owner"]>>();
 
 // REST-only stack for processes without a running gateway bridge (e.g.
@@ -276,7 +315,7 @@ function getRestStack(acct: OpenMaxChannelConfig): RestStack {
   const key = `${acct.coreUrl}|${acct.orgId}|${acct.agentToken?.slice(0, 12)}`;
   if (restStack?.key === key) return restStack;
   if (!process.env.COCO_RPC_LOG) process.env.COCO_RPC_LOG = "0";
-  const storage = fileStorage(path.join(getDataDir(), "kv.json"));
+  const storage = fileStorage(path.join(getDataDir().dir, "kv.json"));
   const tokenManager = new TokenManager({
     apiKey: acct.agentToken,
     coreUrl: acct.coreUrl,
@@ -760,6 +799,65 @@ async function syncStartupOwner(
   }
 }
 
+async function consumeNewMember(
+  dataDir: string,
+  orgId: string,
+  sessionFile: string,
+  exchangeMember: () => Promise<string>,
+  http: CwsHttpClient,
+  logger: { warn: (message: string) => void },
+  signal?: AbortSignal,
+): Promise<void> {
+  const markerFile = path.join(dataDir, "new-member.json");
+  let retryMs = 1_000;
+  while (true) {
+    signal?.throwIfAborted();
+    try {
+      const raw = readOptionalFile(markerFile);
+      if (raw === undefined) return;
+      let marker;
+      try {
+        marker = JSON.parse(raw);
+      } catch {
+        logger.warn("[openmax] ignoring invalid new-member.json");
+        return;
+      }
+      if (typeof marker?.org_id !== "string" || !marker.org_id ||
+          typeof marker?.member_id !== "string" || !marker.member_id) {
+        logger.warn("[openmax] ignoring incomplete new-member.json");
+        return;
+      }
+      if (marker.org_id !== orgId || marker.member_id !== await exchangeMember()) {
+        logger.warn("[openmax] ignoring new-member.json for a different org or member");
+        return;
+      }
+      signal?.throwIfAborted();
+      const status = await http.getForOrg(orgId, http.apiPath("/sync/status"));
+      const delivered = status?.last_delivered_seq;
+      if (!Number.isInteger(delivered) || delivered < 0) throw new Error("Invalid sync status watermark");
+      if (delivered === 0) {
+        const kvFile = path.join(dataDir, "kv.json");
+        signal?.throwIfAborted();
+        migrateInboxLedger(kvFile, orgId);
+        const kv = readKv(kvFile);
+        kv[`inbox-${orgId}.json`] = JSON.stringify({ acked_seq: 0, received: [] });
+        signal?.throwIfAborted();
+        writeJsonAtomic(kvFile, kv);
+        signal?.throwIfAborted();
+        writeJsonAtomic(sessionFile, { inbox_started: true });
+      }
+      signal?.throwIfAborted();
+      fs.unlinkSync(markerFile);
+      return;
+    } catch (err: any) {
+      signal?.throwIfAborted();
+      logger.warn(`[openmax] new-member startup failed: ${err?.message ?? String(err)}; retrying in ${retryMs}ms`);
+      await delay(retryMs, undefined, { signal });
+      retryMs = Math.min(retryMs * 2, 30_000);
+    }
+  }
+}
+
 async function startBridge(hostConfig: object, acct: OpenMaxChannelConfig, log: any, signal?: AbortSignal): Promise<BridgeState> {
   signal?.throwIfAborted();
   // The SDK http client logs full RPC responses (incl. the token-exchange
@@ -767,8 +865,21 @@ async function startBridge(hostConfig: object, acct: OpenMaxChannelConfig, log: 
   // off; an operator can still opt in explicitly.
   if (!process.env.COCO_RPC_LOG) process.env.COCO_RPC_LOG = "0";
 
-  const dataDir = getDataDir();
-  const storage = fileStorage(path.join(dataDir, "kv.json"));
+  // The host can start a replacement after its stop timeout. A last save
+  // from the old bridge must finish before the replacement reads or resets it.
+  if (state) await stopBridge(state);
+  else if (stoppingBridge) await stoppingBridge;
+  signal?.throwIfAborted();
+
+  const { dir: dataDir, persistent } = getDataDir();
+  const fileStore = fileStorage(path.join(dataDir, "kv.json"));
+  const storage = {
+    get: fileStore.get,
+    async set(key: string, value: string) {
+      if (!st.stopped) await fileStore.set(key, value);
+    },
+    ...(persistent ? { durable: true } : {}),
+  };
   const logger = {
     info: (...a: any[]) => log?.info?.(a.join(" ")),
     log: (...a: any[]) => log?.info?.(a.join(" ")),
@@ -777,17 +888,27 @@ async function startBridge(hostConfig: object, acct: OpenMaxChannelConfig, log: 
   };
 
   const orgConfig = buildOrgConfig(acct);
+  let exchangedMember = "";
 
   const tokenManager = new TokenManager({
     apiKey: acct.agentToken,
     coreUrl: acct.coreUrl,
-    storage,
+    storage: {
+      get: fileStore.get,
+      async set(key: string, value: string) {
+        signal?.throwIfAborted();
+        await fileStore.set(key, value);
+      },
+    },
     resolveDefaultOrgId: () => acct.orgId || "",
     // cws-core writes the agent's member_id back on token exchange; keep the
     // live orgConfig in sync so the self-echo / @-mention gates work.
     // NOTE the SDK signature is (orgId, memberId).
     onMemberId: (orgId: string, memberId: string) => {
-      if (orgId === orgConfig.org_id && memberId) orgConfig.self.member_id = memberId;
+      if (orgId === orgConfig.org_id && memberId) {
+        exchangedMember = memberId;
+        orgConfig.self.member_id = memberId;
+      }
     },
     logger,
   });
@@ -811,14 +932,7 @@ async function startBridge(hostConfig: object, acct: OpenMaxChannelConfig, log: 
       fs.renameSync(oldSession, sessionFile(acct.orgId));
       console.log(`[openmax] migrated session-default.json → session-${acct.orgId}.json`);
     }
-    const kvFile = path.join(dataDir, "kv.json");
-    const kv = readJson(kvFile);
-    if (acct.orgId && kv && kv["inbox-default.json"] !== undefined && kv[`inbox-${acct.orgId}.json`] === undefined) {
-      kv[`inbox-${acct.orgId}.json`] = kv["inbox-default.json"];
-      delete kv["inbox-default.json"];
-      writeJson(kvFile, kv);
-      console.log(`[openmax] migrated inbox-default.json → inbox-${acct.orgId}.json`);
-    }
+    if (acct.orgId) migrateInboxLedger(path.join(dataDir, "kv.json"), acct.orgId);
   } catch (err: any) {
     console.warn(`[openmax] slug→org_id store migration failed: ${err?.message}`);
   }
@@ -849,7 +963,9 @@ async function startBridge(hostConfig: object, acct: OpenMaxChannelConfig, log: 
       // sweeps floor at the watermark) — the plugin just persists the session.
       loadSession: (orgId: string) => readJson(sessionFile(orgId)) || {},
       saveSession: (orgId: string, partial: any) => {
-        writeJson(sessionFile(orgId), { ...(readJson(sessionFile(orgId)) || {}), ...partial });
+        if (!st.stopped) {
+          writeJson(sessionFile(orgId), { ...(readJson(sessionFile(orgId)) || {}), ...partial });
+        }
       },
       // Self-name hydration barrier: fetch the authoritative display_name so
       // text "@Name" mention detection matches what cws-fe renders. Without
@@ -941,8 +1057,20 @@ async function startBridge(hostConfig: object, acct: OpenMaxChannelConfig, log: 
     await policy.reconcile();
     signal?.throwIfAborted();
 
+    if (persistent) {
+      await consumeNewMember(dataDir, orgConfig.org_id, sessionFile(orgConfig.org_id), async () => {
+        if (!exchangedMember) {
+          signal?.throwIfAborted();
+          await tokenManager.exchange(orgConfig.org_id);
+          if (!exchangedMember) throw new Error("No member ID in exchanged credentials");
+        }
+        return exchangedMember;
+      }, http, logger, signal);
+    }
+    signal?.throwIfAborted();
     state = st;
-    await bridge.start();
+    st.starting = bridge.start();
+    await st.starting;
     signal?.throwIfAborted();
   } catch (err) {
     await stopBridge(st);
@@ -973,15 +1101,27 @@ async function stopBridge(target?: BridgeState): Promise<void> {
     st.ownerSyncTimer = undefined;
   }
   // Keep accepting policy events while the host drains the current bridge.
+  const wasCurrent = state === st;
   st.stopping = (async () => {
     await st.policy.stop();
     if (state === st) state = null;
     try {
+      await st.starting?.catch(() => {});
       await st.bridge.stop();
     } catch {
       /* stopping a half-started bridge must not throw out of the gateway */
+    } finally {
+      st.stopped = true;
     }
   })();
+  if (wasCurrent) {
+    const stopping = st.stopping;
+    stoppingBridge = stopping;
+    const clear = () => {
+      if (stoppingBridge === stopping) stoppingBridge = undefined;
+    };
+    void stopping.then(clear, clear);
+  }
   return st.stopping;
 }
 
