@@ -157,6 +157,46 @@ test("a failing baseline read retries without reporting local defaults", async (
   assert.deepEqual(await fake.read(), { ...initialPolicy, dm_policy: "open", updated_at: 2 });
 });
 
+test("retries a failed startup read and saves the server policy without a web edit", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fake = server();
+  const account = plugin(t, fake);
+  fake.beforeRead = async () => { throw new Error("GET unavailable"); };
+  await account.policy.reconcile();
+  assert.equal(account.writes.length, 0);
+  fake.beforeRead = async () => {};
+  t.mock.timers.tick(2_000);
+  await setImmediate();
+  assert.deepEqual(fake.calls, ["GET", "GET"]);
+  assert.equal(account.live().groupPolicy, "allowlist");
+  assert.equal(account.writes.length, 1);
+  assert.equal(account.writes[0].groups?.["retained-group"].mode, "smart");
+  assert.equal(fake.reports.length, 0);
+});
+
+test("keeps and reports a web edit received during a reconcile read of newer server policy", async (t) => {
+  const fake = server();
+  const account = plugin(t, fake);
+  await account.policy.reconcile();
+  await fake.report({ ...initialPolicy, dm_policy: "allowlist" });
+  const blocked = deferred();
+  fake.beforeRead = () => blocked.promise;
+  const periodic = account.policy.reconcile();
+  try {
+    await setImmediate();
+    assert.equal(fake.calls.at(-1), "GET");
+    account.dm("open");
+    blocked.resolve();
+    await periodic;
+    assert.equal(account.live().dmPolicy, "open");
+    assert.equal(fake.reports.length, 2);
+    assert.equal(fake.reports[1].dm_policy, "open");
+    assert.equal((await fake.read()).dm_policy, "open");
+  } finally {
+    blocked.resolve();
+  }
+});
+
 test("failed report does not persist or pull and retries the edit", async (t) => {
   const fake = server();
   const account = plugin(t, fake);
@@ -218,7 +258,11 @@ for (const succeeds of [false, true]) {
     assert.equal((await fake.read()).dm_policy, "open");
     assert.equal((await fake.read()).group_scope, "disabled");
     assert.equal(fake.calls[1], "PUT");
-    if (!succeeds) assert.equal(fake.calls[2], "PUT");
+    assert.equal(fake.calls[succeeds ? 3 : 2], "PUT");
+    if (succeeds) {
+      await account.policy.reconcile();
+      assert.equal(fake.attempts.length, 2, "reconcile does not resend the already reported edit");
+    }
   });
 }
 

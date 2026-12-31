@@ -99,7 +99,9 @@ async function legacyReload(host, source, baseline = false) {
   try {
     await withGateway(host, source, baseline ? "verify policy regression on v1.2.1" : "legacy host drains edits on reload",
       { localOwner: ownerId, route: server.route }, async (context) => {
-        await context.edit((account) => { account.access.dmPolicy = "open"; });
+        await context.edit((account) => {
+          account.access = { dmPolicy: "open", dmAllowFrom: [], groupPolicy: "open", groups: {} };
+        });
         context.start();
         await ready(context);
         edit(context, "dm_policy_changed", { policy: "owner" });

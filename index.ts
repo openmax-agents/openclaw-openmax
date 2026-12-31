@@ -255,12 +255,6 @@ interface BridgeState {
   stopping?: Promise<void>;
 }
 
-// Periodic owner + self-display-name pull from cws-core. The event-driven path
-// (owner_changed → syncOwnerFromCore) covers live edits; this timer is the
-// heal-on-a-schedule safety net that mirrors zylos-openmax's 5-min
-// `owner-config-sync` task (comm-bridge.js periodicSync) — it also lets the
-// display_name hydrate once member_id is written back if the WS-open barrier
-// missed it. The SDK arms no owner timer of its own.
 let state: BridgeState | null = null;
 
 // REST-only stack for processes without a running gateway bridge (e.g.

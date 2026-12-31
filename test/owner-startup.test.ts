@@ -55,6 +55,7 @@ const sdk = {
       assert.equal(orgId, "org");
       assert.equal(path, "/agents/self/reported-policy");
       scenario.reports?.push(structuredClone(payload));
+      if (scenario.reports) scenario.steps.push("report");
       if (scenario.policy) scenario.policy = { ...payload, updated_at: scenario.policy.updated_at + 1 };
     }
   },
@@ -257,4 +258,34 @@ test("the registered gateway reports and persists a batched web edit against the
   assert.deepEqual(reports, [expectedReport]);
   assert.deepEqual(scenario.policy, { ...updated, updated_at: 2 });
   assert.equal(steps.at(-1), "write-access:none");
+});
+
+test("persists the server policy before starting the bridge", async (t) => {
+  const policy = {
+    dm_policy: "open", group_scope: "allowlist", group_allowlist: [], groups: [], updated_at: 1,
+  };
+  const { steps } = begin(t, { policy });
+  await setImmediate();
+  assert.ok(steps.includes("start"), "bridge started");
+  assert.deepEqual(steps.filter((step) => step === "write-access:none" || step === "start"),
+    ["write-access:none", "start"]);
+});
+
+test("reports a pending web edit before stopping the bridge", async (t) => {
+  const policy = {
+    dm_policy: "owner", group_scope: "allowlist", group_allowlist: [], groups: [], updated_at: 1,
+  };
+  const reports: unknown[] = [];
+  const { controller, done, steps } = begin(t, { policy, reports });
+  await setImmediate();
+  assert.ok(scenario.configEvent, "registered bridge started");
+  await scenario.configEvent("agent.config.dm_policy_changed", { policy: "open" });
+  assert.equal(reports.length, 0);
+  controller.abort();
+  await done;
+  assert.deepEqual(reports, [{
+    dm_policy: "open", dm_allowlist: [], group_scope: "allowlist", group_allowlist: [], groups: [],
+  }]);
+  assert.equal(scenario.policy?.dm_policy, "open");
+  assert.deepEqual(steps.filter((step) => step === "report" || step === "stop"), ["report", "stop"]);
 });

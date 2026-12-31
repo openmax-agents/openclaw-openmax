@@ -841,7 +841,6 @@ export class PolicySync {
     if (this.closed) return;
     if (outcome.action === "failed") {
       if (this.revision === revision) this.scheduleRetry();
-      else this.schedule(POLICY_DEBOUNCE_MS);
       return;
     }
 
@@ -858,7 +857,6 @@ export class PolicySync {
       this.scheduleRetry();
     }
     if (!this.closed && revision === this.revision) await this.options.persistAccess(access);
-    if (revision !== this.revision) this.schedule(POLICY_DEBOUNCE_MS);
   }
 
   stop(): Promise<void> {
