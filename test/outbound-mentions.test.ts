@@ -18,13 +18,14 @@ hook.deregister();
 
 const detail = "/api/v1/conversations/topic";
 const members = "/api/v1/conversations/group/members";
-const messages = `${detail}/messages`;
 const mention = (member_id: string) => ({ type: "member", member_id });
 let sequence = 0;
 
 function setup(t: TestContext, conversation: { type: string; parent_conversation_id?: string } = {
   type: "GROUP", parent_conversation_id: "group",
-}) {
+}, conversationId = "topic") {
+  const conversationPath = `/api/v1/conversations/${conversationId}`;
+  const messages = `${conversationPath}/messages`;
   const dir = mkdtempSync(join(tmpdir(), "openmax-outbound-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const orgId = `org-${++sequence}`;
@@ -43,7 +44,7 @@ function setup(t: TestContext, conversation: { type: string; parent_conversation
       } else {
         reads.push(path);
         await behavior?.(path);
-        if (path === detail) data = conversation;
+        if (path === conversationPath) data = conversation;
         else if (path === members) {
           data = [
             { display_name: "张三", member_id: "zhang" }, { display_name: "李四", member_id: "li" },
@@ -65,7 +66,8 @@ function setup(t: TestContext, conversation: { type: string; parent_conversation
     logger: { info() {} },
   } as Parameters<typeof plugin.register>[0]);
   const cfg = { channels: { openmax: { coreUrl, orgId, agentToken: "fake-key" } } };
-  const to = conversation.parent_conversation_id ? "group|thread:topic" : "topic";
+  const to = conversation.parent_conversation_id
+    ? `${conversation.parent_conversation_id}|thread:${conversationId}` : conversationId;
   return {
     send: (text: string) => channel.outbound.sendText({ cfg, to, text }),
     sends, reads,
@@ -85,18 +87,24 @@ test("ordinary text keeps its original request shape and skips roster reads", as
   });
 });
 
-test("uses the topic's parent roster and matches SDK name boundaries", async (t) => {
-  const app = setup(t);
-  const cases = [
-    ["@张三 看一下", "zhang"], ["@Anna"], ["@ann.chen"], ["@Ann_x"],
-    ["@Ann.", "ann"], ["@Ann-", "ann"], ["@Ann，", "ann"], ["@alice wong", "wong"],
-  ];
-  for (const [text, member] of cases) {
-    await app.send(text);
-    assert.deepEqual(app.sends.at(-1).mentions, member ? [mention(member)] : undefined, text);
-  }
-  assert.deepEqual(app.reads, [detail, members]);
-});
+for (const conversationId of ["group", "topic"]) {
+  test(`uses the group roster for ${conversationId} text and matches SDK name boundaries`, async (t) => {
+    const app = setup(t, {
+      type: "GROUP",
+      ...(conversationId === "topic" ? { parent_conversation_id: "group" } : {}),
+    }, conversationId);
+    const cases = [
+      ["@张三 看一下", "zhang"], ["@Anna"], ["@ann.chen"], ["@Ann_x"],
+      ["@Ann.", "ann"], ["@Ann-", "ann"], ["@Ann，", "ann"], ["@alice wong", "wong"],
+    ];
+    for (const [text, member] of cases) {
+      await app.send(text);
+      assert.deepEqual(app.sends.at(-1).mentions, member ? [mention(member)] : undefined, text);
+    }
+    assert.deepEqual(app.reads, [`/api/v1/conversations/${conversationId}`, members]);
+    assert.equal(app.sends.length, cases.length);
+  });
+}
 
 for (const parent of [undefined, "group"]) {
   test(`skips the roster for a DM ${parent ? "topic" : "conversation"}`, async (t) => {
